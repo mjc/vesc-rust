@@ -62,19 +62,6 @@ pub(crate) const FLOAT_OUT_BOY_MAIN_THREAD_LOOP_TIME_US: u32 = 2_000;
 pub(crate) const FLOAT_OUT_BOY_MAIN_THREAD_PERIOD: VescSeconds =
     VescSeconds::from_seconds(1.0 / 500.0);
 
-// All tune fields fit below byte 256. Half-open byte offsets keep the table
-// to two bytes per range on the controller.
-const TUNE_DEFAULT_BYTE_RANGES: &[core::ops::Range<u8>] = &[
-    4..18,
-    24..28,
-    87..95,
-    97..99,
-    108..118,
-    119..135,
-    143..180,
-    248..249,
-];
-
 fn wire_speed_kph(value: WireByte) -> Speed {
     value.scaled(1.0, 0.0, Speed::from_kilometers_per_hour)
 }
@@ -1194,39 +1181,53 @@ impl ConfigWireSlot {
     }
 }
 
-pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
-    let mut wire_offset = HEAD_OFFSET;
-    let mut float_slot = 0_u8;
-    let mut byte_slot = 0_u8;
-    let mut schema_index = 0_usize;
-    loop {
-        assert!(schema_index < 2, "unknown config wire offset");
-        let mut schema: &[WireField] = if schema_index == 0 {
-            &HEAD_SCHEMA
+struct WireCursor {
+    offset: usize,
+    float: u8,
+    byte: u8,
+}
+
+impl WireCursor {
+    const HEAD: Self = Self {
+        offset: HEAD_OFFSET,
+        float: 0,
+        byte: 0,
+    };
+    const TAIL: Self = Self {
+        offset: TAIL_OFFSET,
+        float: HEAD_FLOAT_COUNT.to_le_bytes()[0],
+        byte: HEAD_BYTE_COUNT.to_le_bytes()[0],
+    };
+
+    const fn advance(&mut self, field: WireField) -> ConfigWireSlot {
+        let counter = if field.is_byte() {
+            &mut self.byte
         } else {
-            wire_offset = TAIL_OFFSET;
-            &TAIL_SCHEMA
+            &mut self.float
         };
-        while let Some((&field, rest)) = schema.split_first() {
-            if wire_offset == offset {
-                return ConfigWireSlot {
-                    slot: if field.is_byte() {
-                        byte_slot
-                    } else {
-                        float_slot
-                    },
-                    field,
-                };
+        let slot = *counter;
+        *counter = counter.wrapping_add(1);
+        self.offset = self.offset.wrapping_add(field.wire_len());
+        ConfigWireSlot { slot, field }
+    }
+}
+
+pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
+    let (mut cursor, mut schema) = if offset >= TAIL_OFFSET {
+        (WireCursor::TAIL, TAIL_SCHEMA.as_slice())
+    } else {
+        (WireCursor::HEAD, HEAD_SCHEMA.as_slice())
+    };
+    loop {
+        assert!(!schema.is_empty(), "unknown config wire offset");
+        if let [field, rest @ ..] = schema {
+            let start = cursor.offset;
+            let slot = cursor.advance(*field);
+            if offset == start {
+                return slot;
             }
-            if field.is_byte() {
-                byte_slot = byte_slot.wrapping_add(1);
-            } else {
-                float_slot = float_slot.wrapping_add(1);
-            }
-            wire_offset = wire_offset.wrapping_add(field.wire_len());
             schema = rest;
         }
-        schema_index = schema_index.wrapping_add(1);
     }
 }
 
@@ -1419,6 +1420,8 @@ const fn schema_byte_count(mut schema: &[WireField]) -> usize {
 }
 
 const _: () = {
+    assert!(N_CONFIG_FLOATS <= 255);
+    assert!(N_CONFIG_BYTES <= 255);
     assert!(schema_wire_len(&HEAD_SCHEMA) == HEAD_WIRE_LEN);
     assert!(schema_wire_len(&TAIL_SCHEMA) == TAIL_WIRE_LEN);
     assert!(schema_float_count(&HEAD_SCHEMA) == HEAD_FLOAT_COUNT);
@@ -1448,31 +1451,22 @@ fn ratio_or_zero(value: f32) -> Ratio {
     Ratio::from_ratio(value).unwrap_or(Ratio::ZERO)
 }
 
-fn decode_region(
-    schema: &[WireField],
-    src: &[u8],
-    floats: &mut core::slice::IterMut<'_, f32>,
-    bytes: &mut core::slice::IterMut<'_, u8>,
-) -> Option<()> {
-    let mut input = src.iter().copied();
-    for &field in schema {
-        let first = input.next()?;
-        if let WireField::RawByte = field {
-            *bytes.next()? = first;
-            continue;
+#[derive(Clone, Copy)]
+enum ConfigSection {
+    Control,
+    Tail,
+    Tune,
+}
+
+impl ConfigSection {
+    const fn includes(self, offset: usize) -> bool {
+        match self {
+            Self::Control | Self::Tail => true,
+            Self::Tune => {
+                matches!(offset, 4..=17 | 24..=27 | 87..=94 | 97..=98 | 108..=117 | 119..=134 | 143..=179)
+            }
         }
-        *floats.next()? = if let WireField::U8Float = field {
-            f32::from(first)
-        } else {
-            let pair = [first, input.next()?];
-            let raw = match field {
-                WireField::U16Div1 | WireField::U16Div1000 => f32::from(u16::from_be_bytes(pair)),
-                _ => f32::from(i16::from_be_bytes(pair)),
-            };
-            raw / field.divisor()
-        };
     }
-    input.next().is_none().then_some(())
 }
 
 fn encode_region(
@@ -1623,17 +1617,33 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn decode_from_bytes(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) {
-        let mut floats = self.floats.iter_mut();
-        let mut bytes = self.bytes.iter_mut();
-        let (_, rest) = raw.split_at(SIGNATURE_LEN);
-        let (head, rest) = rest.split_at(HEAD_WIRE_LEN);
-        let (leds, tail) = rest.split_at(LED_BYTES_LEN);
-        let head_complete = decode_region(&HEAD_SCHEMA, head, &mut floats, &mut bytes);
-        debug_assert!(head_complete.is_some());
-        self.led_bytes.copy_from_slice(leds);
-        let tail_complete = decode_region(&TAIL_SCHEMA, tail, &mut floats, &mut bytes);
-        debug_assert!(tail_complete.is_some());
-        debug_assert!(floats.next().is_none() && bytes.next().is_none());
+        self.decode_region(raw, ConfigSection::Control);
+        self.led_bytes.copy_from_slice(&raw[HEAD_END..TAIL_OFFSET]);
+        self.decode_region(raw, ConfigSection::Tail);
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn decode_region(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN], section: ConfigSection) {
+        let (schema, mut cursor) = match section {
+            ConfigSection::Control | ConfigSection::Tune => (&HEAD_SCHEMA[..], WireCursor::HEAD),
+            ConfigSection::Tail => (&TAIL_SCHEMA[..], WireCursor::TAIL),
+        };
+        for &field in schema {
+            let start = cursor.offset;
+            let slot = cursor.advance(field);
+            if section.includes(start) {
+                self.decode_slot(slot, raw.get(start..cursor.offset).unwrap_or_default());
+            }
+        }
+    }
+
+    fn decode_slot(&mut self, slot: ConfigWireSlot, bytes: &[u8]) {
+        let value = match bytes {
+            [one] => u16::from(*one),
+            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
+            _ => return,
+        };
+        self.set_slot_raw(slot, value);
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1706,20 +1716,8 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn reset_tune_defaults_in_place(&mut self) {
-        let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
-        self.encode_into_bytes(&mut raw);
-        for field in TUNE_DEFAULT_BYTE_RANGES {
-            let range = usize::from(field.start)..usize::from(field.end);
-            if let Some((dst, defaults)) = raw
-                .get_mut(range.clone())
-                .zip(FLOAT_OUT_BOY_DEFAULT_CONFIG.get(range))
-            {
-                for (byte, &default) in dst.iter_mut().zip(defaults) {
-                    *byte = default;
-                }
-            }
-        }
-        self.decode_from_bytes(&raw);
+        self.decode_region(&FLOAT_OUT_BOY_DEFAULT_CONFIG, ConfigSection::Tune);
+        self.set_byte(B_BEEPER_ENABLED, FLOAT_OUT_BOY_DEFAULT_CONFIG[248]);
     }
 
     pub(crate) fn control_section_eq(&self, other: &Self) -> bool {
@@ -2638,6 +2636,18 @@ mod native_config_tests {
     use super::*;
 
     #[test]
+    fn tune_reset_keeps_unrelated_native_values_at_full_precision() {
+        let mut cfg = FloatOutBoyConfig::defaults();
+        let untouched = 0.123_456_f32;
+        cfg.set_float(F_ATR_FILTER_TIME_CONSTANT, untouched);
+        cfg.reset_tune_defaults_in_place();
+        assert_eq!(
+            cfg.float(F_ATR_FILTER_TIME_CONSTANT).to_bits(),
+            untouched.to_bits()
+        );
+    }
+
+    #[test]
     fn wire_slot_walker_matches_every_schema_boundary() {
         for (schema, start, float_base, byte_base) in [
             (&HEAD_SCHEMA[..], HEAD_OFFSET, 0_u8, 0_u8),
@@ -3452,12 +3462,12 @@ mod native_config_tests {
 
     #[test]
     fn wire_field_codec_round_trips_all_values_bit_for_bit() {
-        let mut floats = [0.0_f32; 1];
-        let mut bytes = [0_u8; 1];
+        let mut cfg = FloatOutBoyConfig::ZEROED;
         let mut encoded = [0_u8; 2];
-
-        let encode_one = |schema: &[WireField], floats: &[f32], bytes: &[u8], out: &mut [u8]| {
-            encode_region(schema, &mut floats.iter(), &mut bytes.iter(), out).unwrap();
+        let mut round_trip = |field, src: &[u8], out: &mut [u8]| {
+            cfg.decode_slot(ConfigWireSlot { slot: 0, field }, src);
+            encode_region(&[field], &mut cfg.floats.iter(), &mut cfg.bytes.iter(), out).unwrap();
+            cfg.floats[0]
         };
 
         for field in [
@@ -3468,23 +3478,17 @@ mod native_config_tests {
             WireField::I16Div10000,
             WireField::I16Div100000,
         ] {
-            let schema = [field];
             for raw in i16::MIN..=i16::MAX {
                 let src = raw.to_be_bytes();
-                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
-                    .unwrap();
-                encode_one(&schema, &floats, &bytes, &mut encoded);
+                round_trip(field, &src, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
         }
 
         for field in [WireField::U16Div1, WireField::U16Div1000] {
-            let schema = [field];
             for raw in 0_u16..=u16::MAX {
                 let src = raw.to_be_bytes();
-                decode_region(&schema, &src, &mut floats.iter_mut(), &mut bytes.iter_mut())
-                    .unwrap();
-                encode_one(&schema, &floats, &bytes, &mut encoded);
+                round_trip(field, &src, &mut encoded);
                 assert_eq!(encoded, src, "field {:?}, raw {raw}", field as u8);
             }
         }
@@ -3492,15 +3496,8 @@ mod native_config_tests {
         let mut encoded_byte = [0_u8; 1];
         for raw in 0_u8..=u8::MAX {
             let src = [raw];
-            decode_region(
-                &[WireField::U8Float],
-                &src,
-                &mut floats.iter_mut(),
-                &mut bytes.iter_mut(),
-            )
-            .unwrap();
-            assert_eq!(floats[0].to_bits(), f32::from(raw).to_bits());
-            encode_one(&[WireField::U8Float], &floats, &bytes, &mut encoded_byte);
+            let value = round_trip(WireField::U8Float, &src, &mut encoded_byte);
+            assert_eq!(value.to_bits(), f32::from(raw).to_bits());
             assert_eq!(encoded_byte, src, "U8Float raw {raw}");
         }
     }
