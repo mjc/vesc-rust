@@ -232,10 +232,9 @@ impl FloatOutBoyShared {
         ride_data: &super::RideData,
         atr_transition_boost: f32,
     ) {
-        for _ in 0..self.recorder_queue.capacity() {
-            let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
-                break;
-            };
+        let frames = (0..self.recorder_queue.capacity())
+            .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
+        for frame in frames {
             let _ = domain.recorder.sample_with(frame.timestamp, |sample| {
                 encode_sample(ride_data, atr_transition_boost, &frame, sample);
             });
