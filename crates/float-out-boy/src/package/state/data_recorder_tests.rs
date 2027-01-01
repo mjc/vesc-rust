@@ -9,6 +9,18 @@ use vescpkg_rs::{
 };
 
 impl FloatOutBoyShared {
+    fn configure_data_recorder_sample_rate(&self, rate: SampleRate, token: &mut impl LockToken) {
+        self.update_recorder(Some(rate), None, token);
+    }
+
+    fn trigger_data_recorder(
+        &self,
+        trigger: super::DataRecorderTrigger,
+        token: &mut impl LockToken,
+    ) {
+        self.with_state(|state| self.update_recorder(None, Some((trigger, state)), token));
+    }
+
     pub(in crate::package) fn with_data_recorder_locked_for_test<R>(
         &self,
         token: &mut impl LockToken,
@@ -33,7 +45,12 @@ impl FloatOutBoyShared {
     ) {
         self.data_recorder.with_lock(token, |domain| {
             let _ = domain.recorder.sample_with(timestamp, |sample| {
-                super::data_recorder::encode_sample(ride, &frame, sample);
+                super::data_recorder::encode_sample(
+                    &ride.0,
+                    ride.1.atr_transition_boost,
+                    &frame,
+                    sample,
+                );
             });
             self.sync_recorder_flags(&domain.recorder);
         });
@@ -635,7 +652,7 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
     );
     assert_eq!(shared.recorder_queue.len(), 1);
     // The main loop drains the first frame without stopping recording.
-    shared.try_drain_recorder_queue(&mut lock);
+    shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut lock));
     assert!(shared.recorder_queue.is_empty());
     assert_eq!(
         shared.recorder_status.load(),
@@ -657,4 +674,74 @@ fn imu_read_queues_recorder_frames_only_when_active_and_drain_flushes_them() {
     assert!(shared.recorder_queue.is_empty());
     assert_eq!(shared.recorder_status.load(), super::RecorderStatus::Idle);
     assert_eq!(&bytes[2..6], &2_u32.to_be_bytes());
+}
+
+#[test]
+fn main_recorder_drain_uses_owned_ride_data_and_preserves_wire_bytes() {
+    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let (shared, mut imu, _, mut tokens) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let expected = new_shared();
+    let timestamp = SystemInstant::from_ticks(123);
+    for recorder in [&shared, &expected] {
+        request(recorder, Command::DataRecord, &[1, 1, 1]);
+    }
+    sample(&expected, timestamp);
+    let frame = shared.with_state(|state| state.recorder_sample_frame_for_test(timestamp));
+    shared
+        .recorder_queue
+        .push(&mut imu.recorder_tx, frame)
+        .unwrap();
+
+    // Distinguish Main's input from the separate copy visible to callbacks.
+    let mut callback_ride = shared.ride_telemetry.try_read().unwrap();
+    callback_ride.1.atr_transition_boost = 17.0;
+    shared
+        .ride_telemetry
+        .write_ref(&mut tokens.main_seed.tx.tx, &callback_ride);
+    let drain = || {
+        shared.with_state(|state| {
+            shared.try_drain_recorder_queue(state, &mut NoSlowIo::new_for_test());
+        });
+    };
+    shared.with_data_recorder_locked_for_test(&mut NoSlowIo::new_for_test(), drain);
+    assert_eq!(shared.recorder_queue.len(), 1);
+    drain();
+    assert!(shared.recorder_queue.is_empty());
+    let data = |source| reply(source, Command::DataRecord, &[2, 2, 0, 0, 0, 0]);
+    assert_eq!(data(&shared), data(&expected));
+}
+
+#[test]
+fn recorder_rate_change_applies_before_draining_and_stopping() {
+    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let (shared, mut imu, _, _) = FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut io = NoSlowIo::new_for_test();
+    shared.configure_data_recorder_sample_rate(SampleRate::from_hertz(48.0), &mut io);
+    request(&shared, Command::DataRecord, &[1, 1, 1]);
+    // The ten-second test window keeps every twentieth frame at 48 Hz,
+    // and every tenth at 24 Hz. Only the new rate can produce a record.
+    for tick in 1..=10 {
+        shared
+            .recorder_queue
+            .push(
+                &mut imu.recorder_tx,
+                super::RecorderSampleFrame {
+                    timestamp: SystemInstant::from_ticks(tick),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    shared.with_state(|state| {
+        shared.update_recorder(
+            Some(SampleRate::from_hertz(24.0)),
+            Some((super::DataRecorderTrigger::Stop, state)),
+            &mut io,
+        );
+    });
+    assert!(shared.recorder_queue.is_empty());
+    assert_eq!(shared.recorder_status.load(), super::RecorderStatus::Idle);
+    let data = reply(&shared, Command::DataRecord, &[2, 2, 0, 0, 0, 0]);
+    assert_eq!(data.len(), 39);
+    assert_eq!(&data[6..10], &10_u32.to_be_bytes());
 }

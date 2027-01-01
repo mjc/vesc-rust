@@ -157,11 +157,11 @@ pub(in crate::package) enum DataRecorderTrigger {
 }
 
 pub(super) fn encode_sample(
-    ride: &super::RideTelemetrySnapshot,
+    ride_data: &super::RideData,
+    atr_transition_boost: f32,
     frame: &RecorderSampleFrame,
     sample: &mut [u8; SAMPLE_SIZE],
 ) {
-    let (ride_data, details) = ride;
     let ride_state = ride_data.ride_state();
     let setpoints = ride_data.setpoints();
     let flags = ride_state.setpoint_adjustment().id() << 4
@@ -185,7 +185,7 @@ pub(super) fn encode_sample(
         setpoints.atr().as_degrees(),
         setpoints.torque_tilt().as_degrees(),
         frame.balance_current.current().as_amps(),
-        details.atr_transition_boost,
+        atr_transition_boost,
     ];
     sample[4] = flags;
     for (target, value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(values) {
@@ -226,45 +226,39 @@ impl FloatOutBoyShared {
         self.recorder_status.store(status);
     }
 
-    fn read_ride_for_pending_recorder_frames<'a>(
-        &self,
-        slot: &'a mut core::mem::MaybeUninit<super::RideTelemetrySnapshot>,
-    ) -> Option<&'a super::RideTelemetrySnapshot> {
-        if self.recorder_queue.is_empty() {
-            return None;
-        }
-        Some(self.ride_telemetry.read_into_uninit(slot)?)
-    }
-
     fn drain_recorder_queue_locked(
         &self,
         domain: &mut DataRecorderDomain,
-        ride: &super::RideTelemetrySnapshot,
+        ride_data: &super::RideData,
+        atr_transition_boost: f32,
     ) {
         for _ in 0..self.recorder_queue.capacity() {
             let Some(frame) = self.recorder_queue.pop(&mut domain.rx) else {
                 break;
             };
             let _ = domain.recorder.sample_with(frame.timestamp, |sample| {
-                encode_sample(ride, &frame, sample);
+                encode_sample(ride_data, atr_transition_boost, &frame, sample);
             });
         }
     }
 
-    /// Try to drain up to one full queue of lock-free IMU frames.
-    ///
-    /// Returns if `recorder_queue` is empty or `ride_telemetry` is unavailable.
-    /// A contended recorder lock is usually skipped, but on ARM a race while
-    /// acquiring the underlying OS mutex can still block.
+    /// Main still owns the previous tick's ride data at this point. Skip a
+    /// busy recorder, subject to the OS mutex race documented by `try_with_lock`.
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn try_drain_recorder_queue(&self, token: &mut impl LockToken) {
-        let mut ride = core::mem::MaybeUninit::uninit();
-        let Some(ride) = self.read_ride_for_pending_recorder_frames(&mut ride) else {
-            return;
-        };
-        let _ = self.data_recorder.try_with_lock(token, |domain| {
-            self.drain_recorder_queue_locked(domain, ride);
-        });
+    pub(in crate::package) fn try_drain_recorder_queue(
+        &self,
+        state: &super::FloatOutBoyPackageState,
+        token: &mut impl LockToken,
+    ) {
+        if !self.recorder_queue.is_empty() {
+            let _ = self.data_recorder.try_with_lock(token, |domain| {
+                self.drain_recorder_queue_locked(
+                    domain,
+                    &state.all_data_payloads,
+                    state.ride_modifiers.transition_boost(),
+                );
+            });
+        }
     }
 
     pub(in crate::package) fn initialize_data_recorder(
@@ -293,39 +287,34 @@ impl FloatOutBoyShared {
         });
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn configure_data_recorder_sample_rate(
+    /// Apply Main's changes under one recorder lock. The updated rate governs
+    /// any samples queued between the periodic drain and the stop request.
+    pub(in crate::package) fn update_recorder(
         &self,
-        sample_rate: SampleRate,
+        rate: Option<SampleRate>,
+        trigger: Option<(DataRecorderTrigger, &super::FloatOutBoyPackageState)>,
         token: &mut impl LockToken,
     ) {
         self.data_recorder.with_lock(token, |domain| {
-            let _ = domain
-                .recorder
-                .records_mut()
-                .configure_sample_rate(sample_rate, Some(TARGET_RECORDING_WINDOW));
-        });
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn trigger_data_recorder(
-        &self,
-        trigger: DataRecorderTrigger,
-        token: &mut impl LockToken,
-    ) {
-        let engage = matches!(trigger, DataRecorderTrigger::Start);
-        let mut pending_ride = core::mem::MaybeUninit::uninit();
-        let pending_ride = if engage {
-            None
-        } else {
-            self.read_ride_for_pending_recorder_frames(&mut pending_ride)
-        };
-        self.data_recorder.with_lock(token, |domain| {
-            if let Some(ride) = pending_ride {
-                self.drain_recorder_queue_locked(domain, ride);
+            if let Some(rate) = rate {
+                let _ = domain
+                    .recorder
+                    .records_mut()
+                    .configure_sample_rate(rate, Some(TARGET_RECORDING_WINDOW));
             }
-            domain.recorder.trigger(engage);
-            self.sync_recorder_flags(&domain.recorder);
+            if let Some((trigger, state)) = trigger {
+                if trigger == DataRecorderTrigger::Stop {
+                    self.drain_recorder_queue_locked(
+                        domain,
+                        &state.all_data_payloads,
+                        state.ride_modifiers.transition_boost(),
+                    );
+                }
+                domain
+                    .recorder
+                    .trigger(trigger == DataRecorderTrigger::Start);
+                self.sync_recorder_flags(&domain.recorder);
+            }
         });
     }
 
@@ -369,11 +358,15 @@ impl AvailableRecorder<'_> {
         io: &mut vescpkg_rs::FirmwareEffects,
     ) -> Option<usize> {
         let shared = self.0;
-        let mut pending_ride = core::mem::MaybeUninit::uninit();
-        let pending_ride = shared.read_ride_for_pending_recorder_frames(&mut pending_ride);
+        let mut ride = core::mem::MaybeUninit::uninit();
+        let pending_ride = if shared.recorder_queue.is_empty() {
+            None
+        } else {
+            shared.ride_telemetry.read_into_uninit(&mut ride)
+        };
         shared.data_recorder.with_lock(io, |domain| {
             if let Some(ride) = pending_ride {
-                shared.drain_recorder_queue_locked(domain, ride);
+                shared.drain_recorder_queue_locked(domain, &ride.0, ride.1.atr_transition_boost);
             }
             let recorder = &mut domain.recorder;
             let reply = recorder.apply_request(request);

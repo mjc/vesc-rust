@@ -197,7 +197,7 @@ fn run_main_thread_startup(
             let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
             (rate, shared.publish_ready(state, seed.tx, frequency_epoch))
         })?;
-    shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
+    shared.update_recorder(Some(imu_filter_frequency), None, io);
     shared.signal_startup();
     Some(MainStartupOutcome {
         main_state: seed.main_state,
@@ -286,10 +286,6 @@ impl FloatOutBoyMainWorker {
                 firmware.clock().high_res_now()
             }),
         };
-        // Drain any IMU recorder samples from the preceding 2 ms window against
-        // the ride snapshot that was live when they fired, before Main updates it.
-        shared.try_drain_recorder_queue(io);
-
         let check_freq = self.freq_check_counter == 0;
         self.freq_check_counter = self
             .freq_check_counter
@@ -302,6 +298,8 @@ impl FloatOutBoyMainWorker {
         };
         let clock = firmware.clock();
         let _ = shared.main_state.with_mut(&mut self.main_state, |state| {
+            // Pair queued IMU frames with the previous tick before ingesting new inputs.
+            shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();
             let should_terminate = firmware.threads().should_terminate();
             let wrote_in_drain = drain_main_inputs(
@@ -338,14 +336,15 @@ impl FloatOutBoyMainWorker {
             outputs.beeper_level =
                 take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
             self.publisher.publish_tick(shared, state, now);
+            if outputs.recorder_sample_rate.is_some() || outputs.recorder_trigger.is_some() {
+                shared.update_recorder(
+                    outputs.recorder_sample_rate,
+                    outputs.recorder_trigger.map(|trigger| (trigger, &*state)),
+                    io,
+                );
+            }
         });
 
-        if let Some(rate) = outputs.recorder_sample_rate {
-            shared.configure_data_recorder_sample_rate(rate, io);
-        }
-        if let Some(trigger) = outputs.recorder_trigger {
-            shared.trigger_data_recorder(trigger, io);
-        }
         if let Some(command) = outputs.audio {
             command.apply(firmware.audio());
         }
