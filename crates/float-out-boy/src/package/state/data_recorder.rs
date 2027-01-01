@@ -87,7 +87,6 @@ pub(super) type FloatOutBoyDataRecorder = DataRecorder<DataRecorderStorage, SAMP
 pub(super) struct DataRecorderDomain {
     pub(super) recorder: FloatOutBoyDataRecorder,
     pub(super) rx: vescpkg_rs::ConsumerPerm<RecorderConsTag>,
-    restarting: bool,
 }
 
 /// A live recorder whose storage was installed before callbacks and workers started.
@@ -154,7 +153,6 @@ impl vescpkg_rs::PackU32 for RecorderStatus {
 /// with no callback in between. Changing the interval retains the count.
 #[derive(Default)]
 pub(in crate::package) struct RecorderSampler {
-    session: u16,
     phase: SampleDecimator,
 }
 
@@ -162,7 +160,7 @@ struct ActiveCapture<'a>(&'a AtomicBool);
 
 impl Drop for ActiveCapture<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -175,10 +173,11 @@ impl RecorderSampler {
     ) {
         shared.recorder_capture_active.store(true, Ordering::SeqCst);
         let _active = ActiveCapture(&shared.recorder_capture_active);
-        if let Some((session, every)) = shared.recorder_status.load_sequential().schedule() {
-            if shared.recorder_reset_phase.swap(false, Ordering::SeqCst) || session != self.session
-            {
-                self.session = session;
+        if let Some((_, every)) = shared.recorder_status.load_sequential().schedule() {
+            // The consumer only sets this while capture is quiescent. A sticky
+            // reset survives any number of restarts between two IMU callbacks.
+            if shared.recorder_reset_phase.load(Ordering::Relaxed) {
+                shared.recorder_reset_phase.store(false, Ordering::Relaxed);
                 self.phase = SampleDecimator::default();
             }
             if let Some(due) = self.phase.select(every, imu.last_sample_ticks) {
@@ -277,7 +276,6 @@ pub(super) fn default_data_recorder_domain(
             DEFAULT_SAMPLE_RATE,
         ),
         rx,
-        restarting: false,
     }
 }
 
@@ -287,41 +285,31 @@ impl FloatOutBoyShared {
             .then_some(AvailableRecorder(self))
     }
 
-    pub(super) fn sync_recorder_flags(&self, recorder: &FloatOutBoyDataRecorder) {
-        let status = match recorder.sampling_schedule() {
-            Some((session, every)) => RecorderStatus::recording(session, every),
-            None if recorder.has_capability() => RecorderStatus::IDLE,
+    // Under the recorder mutex each operation starts at most one session.
+    // Compare adjacent publications, never a generation held by a paused IMU.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn sync_recorder_domain(&self, domain: &mut DataRecorderDomain) {
+        let status = match domain.recorder.sampling_schedule() {
+            Some((session, every)) => {
+                if self.recorder_status.load().schedule().map(|s| s.0) != Some(session) {
+                    // Paired with capture's ordered announcement then load. Either
+                    // we see the old producer, or it sees the closed schedule.
+                    // Main retries a pending restart on its next drain.
+                    self.recorder_status
+                        .store_sequential(RecorderStatus::RESTARTING);
+                    if self.recorder_capture_active.load(Ordering::SeqCst)
+                        || !self.recorder_queue.discard_pending(&mut domain.rx)
+                    {
+                        return;
+                    }
+                    self.recorder_reset_phase.store(true, Ordering::Relaxed);
+                }
+                RecorderStatus::recording(session, every)
+            }
+            None if domain.recorder.has_capability() => RecorderStatus::IDLE,
             None => RecorderStatus::UNAVAILABLE,
         };
-        self.recorder_status.store_sequential(status);
-    }
-
-    fn finish_recorder_restart(&self, domain: &mut DataRecorderDomain) {
-        if domain.restarting && !self.recorder_capture_active.load(Ordering::SeqCst) {
-            while self.recorder_queue.pop(&mut domain.rx).is_some() {}
-            self.recorder_reset_phase.store(true, Ordering::SeqCst);
-            domain.restarting = false;
-            self.sync_recorder_flags(&domain.recorder);
-        }
-    }
-
-    fn begin_recorder_restart(&self, domain: &mut DataRecorderDomain) {
-        domain.restarting = true;
-        self.recorder_status
-            .store_sequential(RecorderStatus::RESTARTING);
-    }
-
-    fn sync_recorder_domain(&self, domain: &mut DataRecorderDomain) {
-        if domain.restarting {
-            if domain.recorder.sampling_schedule().is_some() {
-                self.finish_recorder_restart(domain);
-            } else {
-                domain.restarting = false;
-                self.sync_recorder_flags(&domain.recorder);
-            }
-        } else {
-            self.sync_recorder_flags(&domain.recorder);
-        }
+        self.recorder_status.store(status);
     }
 
     fn drain_recorder_queue_locked(
@@ -330,7 +318,9 @@ impl FloatOutBoyShared {
         ride_data: &super::RideData,
         atr_transition_boost: f32,
     ) {
-        if !self.recorder_queue.is_empty() {
+        if self.recorder_status.load() == RecorderStatus::RESTARTING {
+            self.sync_recorder_domain(domain);
+        } else if !self.recorder_queue.is_empty() {
             let batch = RecorderBatch::new(ride_data, atr_transition_boost);
             let frames = (0..self.recorder_queue.capacity())
                 .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
@@ -354,14 +344,11 @@ impl FloatOutBoyShared {
             || self.recorder_status.load() == RecorderStatus::RESTARTING
         {
             let _ = self.data_recorder.try_with_lock(token, |domain| {
-                self.finish_recorder_restart(domain);
-                if !domain.restarting {
-                    self.drain_recorder_queue_locked(
-                        domain,
-                        &state.all_data_payloads,
-                        state.ride_modifiers.transition_boost(),
-                    );
-                }
+                self.drain_recorder_queue_locked(
+                    domain,
+                    &state.all_data_payloads,
+                    state.ride_modifiers.transition_boost(),
+                );
             });
         }
     }
@@ -412,25 +399,13 @@ impl FloatOutBoyShared {
             }
             match operation {
                 DataRecorderOperation::Rate(_) => (),
-                DataRecorderOperation::Start { .. } => {
-                    if domain.recorder.has_capability()
-                        && domain
-                            .recorder
-                            .flags()
-                            .contains(vescpkg_rs::data_recorder::DataRecorderFlags::AUTOSTART)
-                    {
-                        self.begin_recorder_restart(domain);
-                    }
-                    domain.recorder.trigger(true);
-                }
+                DataRecorderOperation::Start { .. } => domain.recorder.trigger(true),
                 DataRecorderOperation::Stop {
                     ride_data,
                     atr_transition_boost,
                     ..
                 } => {
-                    if !domain.restarting {
-                        self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
-                    }
+                    self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
                     domain.recorder.trigger(false);
                 }
             }
@@ -485,13 +460,8 @@ impl AvailableRecorder<'_> {
             shared.ride_telemetry.read_into_uninit(&mut ride)
         };
         shared.data_recorder.with_lock(io, |domain| {
-            if let Some(ride) = pending_ride
-                && !domain.restarting
-            {
+            if let Some(ride) = pending_ride {
                 shared.drain_recorder_queue_locked(domain, &ride.0, ride.1.atr_transition_boost);
-            }
-            if request == DataRecorderRequest::Record(true) && domain.recorder.has_capability() {
-                shared.begin_recorder_restart(domain);
             }
             let recorder = &mut domain.recorder;
             let reply = recorder.apply_request(request);

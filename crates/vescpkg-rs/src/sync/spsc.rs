@@ -237,6 +237,21 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
         Some(item)
     }
 
+    /// Discard the published prefix in constant time. A concurrent push
+    /// published after the tail snapshot remains available. Returns false if
+    /// another consumer holds the queue. Items must need no drop glue.
+    #[must_use]
+    pub fn discard_pending(&self, _rx: &mut ConsumerPerm<C>) -> bool {
+        const { assert!(!core::mem::needs_drop::<T>()) }
+        if !self.consuming.try_claim() {
+            return false;
+        }
+        let _guard = FlagGuard(&self.consuming);
+        self.head
+            .store(self.tail.load(Ordering::Acquire), Ordering::Release);
+        true
+    }
+
     /// Return whether the queue appears empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -356,6 +371,18 @@ mod tests {
         assert_send_sync::<ConsumerPerm<NonSendTag>>();
         assert_send_sync::<SpscQueue<u32, 4>>();
         assert_send_sync::<SpscQueue<SendOnlyItem, 4, NonSendTag, NonSendTag>>();
+    }
+
+    #[test]
+    fn discard_keeps_a_push_that_is_still_being_built() {
+        let (queue, mut tx, mut rx) = SpscQueue::<u32, 4>::new_parts();
+        queue.push(&mut tx, 1).unwrap();
+        assert!(queue.push_with(&mut tx, || {
+            assert!(queue.discard_pending(&mut rx));
+            2
+        }));
+        assert_eq!(queue.pop(&mut rx), Some(2));
+        assert!(queue.is_empty());
     }
 
     #[test]

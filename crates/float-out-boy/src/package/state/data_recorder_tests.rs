@@ -44,7 +44,7 @@ impl FloatOutBoyShared {
     pub(in crate::package) fn stop_data_recorder(&self, token: &mut impl LockToken) {
         self.data_recorder.with_lock(token, |domain| {
             domain.recorder.replace_storage(None);
-            self.sync_recorder_flags(&domain.recorder);
+            self.sync_recorder_domain(domain);
         });
     }
 
@@ -60,7 +60,7 @@ impl FloatOutBoyShared {
                 super::data_recorder::RecorderBatch::new(&ride.0, ride.1.atr_transition_boost)
                     .encode(frame.imu_values, sample);
             });
-            self.sync_recorder_flags(&domain.recorder);
+            self.sync_recorder_domain(domain);
         });
     }
 
@@ -899,7 +899,7 @@ fn full_queue_drops_the_due_frame_without_shifting_capture_cadence() {
 }
 
 #[test]
-fn audit_restart_imu() {
+fn engage_restart_excludes_queued_imu_samples() {
     use crate::package::imu_callback::FloatOutBoyImuRead;
     use crate::package::test_support::stationary_imu_sample;
     use vescpkg_rs::{Angle, ImuReadHandler};
