@@ -120,7 +120,6 @@ impl<'a> DueBackup<'a> {
 struct MainTickOutputs {
     audio: Option<FloatOutBoyHapticAudioCommand>,
     recorder_trigger: Option<state::DataRecorderTrigger>,
-    recorder_sample_rate: Option<vescpkg_rs::SampleRate>,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 }
 
@@ -150,7 +149,6 @@ fn prepare_main_thread_state_tick_at(
     MainTickOutputs {
         audio: effects.audio,
         recorder_trigger: effects.recorder_trigger,
-        recorder_sample_rate: state.take_changed_imu_filter_frequency(),
         alert_level,
     }
 }
@@ -165,19 +163,13 @@ pub(super) fn prepare_main_thread_state_tick(
     Option<FloatOutBoyBeeperLevel>,
     Option<FloatOutBoyHapticAudioCommand>,
     Option<state::DataRecorderTrigger>,
-    Option<vescpkg_rs::SampleRate>,
 ) {
     // A callback can commit during sampling. Read time under exclusive ownership
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
     let outputs =
         prepare_main_thread_state_tick_at(state, firmware, input, sample, system_time_ticks);
-    (
-        outputs.alert_level,
-        outputs.audio,
-        outputs.recorder_trigger,
-        outputs.recorder_sample_rate,
-    )
+    (outputs.alert_level, outputs.audio, outputs.recorder_trigger)
 }
 
 struct MainStartupOutcome {
@@ -298,10 +290,8 @@ impl FloatOutBoyMainWorker {
                 should_terminate,
             );
             // Poll on the first tick, then every 32 ms, independent of LED retries.
-            if phase == 0 {
-                state.recalibrate_imu_frequency(firmware.settings().imu_sample_rate(), drain_now);
-            }
-            shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
+            let configured = (phase == 0).then(|| firmware.settings().imu_sample_rate());
+            let rate = state.refresh_imu_telemetry(shared, configured, drain_now);
             // Read time after ingesting IMU telemetry so a sample committed
             // during sampling or drain cannot appear to be in the future.
             let now = clock.now();
@@ -333,16 +323,12 @@ impl FloatOutBoyMainWorker {
             self.publisher.publish_tick(shared, state, now);
             let operation = match outputs.recorder_trigger {
                 Some(state::DataRecorderTrigger::Start) => {
-                    Some(state::DataRecorderOperation::Start {
-                        rate: outputs.recorder_sample_rate,
-                    })
+                    Some(state::DataRecorderOperation::Start { rate })
                 }
                 Some(state::DataRecorderTrigger::Stop) => {
-                    Some(state.data_recorder_stop_operation(outputs.recorder_sample_rate))
+                    Some(state.data_recorder_stop_operation(rate))
                 }
-                None => outputs
-                    .recorder_sample_rate
-                    .map(state::DataRecorderOperation::Rate),
+                None => rate.map(state::DataRecorderOperation::Rate),
             };
             if let Some(operation) = operation {
                 shared.update_recorder(operation, io);

@@ -352,7 +352,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let input = crate::package::state::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
-    let (_alert, command, _, _) = super::main_worker::prepare_main_thread_state_tick(
+    let (_alert, command, _) = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
         input,

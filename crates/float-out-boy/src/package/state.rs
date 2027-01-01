@@ -606,7 +606,7 @@ pub(in crate::package) struct PublishedImu<'a>(&'a super::imu_callback::ImuToMai
 
 impl super::imu_callback::ImuToMainTelemetry {
     pub(in crate::package) fn published(&self) -> Option<PublishedImu<'_>> {
-        (self.sample_seq != 0).then_some(PublishedImu(self))
+        self.published.then_some(PublishedImu(self))
     }
 }
 
@@ -684,8 +684,7 @@ pub struct FloatOutBoyPackageState {
     main_frequency_tracker: frequency_tracker::FrequencyTracker,
     // Synced from `ImuToMainTelemetry` (and seeded on startup/test init):
     imu_filter_frequency: vescpkg_rs::SampleRate,
-    last_imu_filter_frequency: vescpkg_rs::SampleRate,
-    last_imu_sample_seq: u32,
+    last_imu_version: vescpkg_rs::SeqlockVersion<super::imu_callback::ImuToMainTag>,
     // Main publishes these epochs before the fast frame that references them.
     imu_events: super::imu_callback::MainToImuEventsPayload,
     pub(in crate::package) motor_config: MotorConfigSnapshot,
@@ -759,7 +758,7 @@ impl FloatOutBoyPackageState {
                         all_data_payloads: RideData::init_in_place(pitch),
                         lights_cmd_ack: vescpkg_rs::pin_init::zeroed(),
                         traction_control: vescpkg_rs::pin_init::zeroed(),
-                        last_imu_sample_seq: vescpkg_rs::pin_init::zeroed(),
+                        last_imu_version: vescpkg_rs::pin_init::zeroed(),
                         charging_ticks: vescpkg_rs::pin_init::zeroed(),
                         disengage_ticks: vescpkg_rs::pin_init::zeroed(),
                         idle_ticks: vescpkg_rs::pin_init::zeroed(),
@@ -803,7 +802,6 @@ impl FloatOutBoyPackageState {
                         frequency_tracker::TRACKING_POLICY,
                     ),
                     imu_filter_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
-                    last_imu_filter_frequency: vescpkg_rs::SampleRate::from_hertz(620.0),
                     main_filters_state: MainFiltersState::Dirty,
                     main_to_aux_publish: AuxPublishState::Pending,
                     pending_lcm: None,
@@ -933,13 +931,42 @@ impl FloatOutBoyPackageState {
         self.motor_config = config;
     }
 
-    pub(in crate::package) fn ingest_imu_telemetry(&mut self, sample: PublishedImu<'_>) {
-        let tel = sample.frame();
-        if tel.sample_seq != self.last_imu_sample_seq {
-            self.last_imu_sample_seq = tel.sample_seq;
-            self.imu_timeout.record_sample(tel.last_sample_ticks);
-            sample.update_attitude(&mut self.all_data_payloads);
+    /// Return one recorder rate change for the entire tick, including any
+    /// recalibration that arrived alongside the latest IMU frame.
+    pub(in crate::package) fn refresh_imu_telemetry(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        configured: Option<vescpkg_rs::SampleRate>,
+        now: SystemInstant,
+    ) -> Option<vescpkg_rs::SampleRate> {
+        let previous = self.imu_filter_frequency;
+        if let Some(rate) = configured {
+            self.recalibrate_imu_frequency(rate, now);
         }
+        let _ = shared.imu_to_main.read_with_version(|version, frame| {
+            if let Some(sample) = frame.published() {
+                if version == self.last_imu_version {
+                    // Main can reset outputs between samples. Only a new publication
+                    // may refresh the watchdog or replace Main's attitude.
+                    self.sync_imu_outputs(sample);
+                } else {
+                    self.last_imu_version = version;
+                    self.ingest_imu_telemetry(sample);
+                }
+            }
+        });
+        (self.imu_filter_frequency != previous).then_some(self.imu_filter_frequency)
+    }
+
+    pub(in crate::package) fn ingest_imu_telemetry(&mut self, sample: PublishedImu<'_>) {
+        self.imu_timeout
+            .record_sample(sample.frame().last_sample_ticks);
+        sample.update_attitude(&mut self.all_data_payloads);
+        self.sync_imu_outputs(sample);
+    }
+
+    fn sync_imu_outputs(&mut self, sample: PublishedImu<'_>) {
+        let tel = sample.frame();
         sample.update_balance(
             &mut self.all_data_payloads,
             self.imu_events.balance_reset_epoch,
@@ -947,17 +974,6 @@ impl FloatOutBoyPackageState {
         self.idle_brake
             .sync_from_imu(tel.brake_timer_ticks, tel.parking_brake_active);
         self.imu_filter_frequency = tel.imu_filter_frequency;
-    }
-
-    pub(in crate::package) fn take_changed_imu_filter_frequency(
-        &mut self,
-    ) -> Option<vescpkg_rs::SampleRate> {
-        if self.imu_filter_frequency == self.last_imu_filter_frequency {
-            None
-        } else {
-            self.last_imu_filter_frequency = self.imu_filter_frequency;
-            Some(self.imu_filter_frequency)
-        }
     }
 
     pub(in crate::package) fn enqueue_tone_command(
@@ -1089,7 +1105,6 @@ impl FloatOutBoyPackageState {
             super::imu_callback::ImuRateUpdate::Initialize,
         );
         self.imu_filter_frequency = start;
-        self.last_imu_filter_frequency = start;
         #[cfg(test)]
         {
             self.test_imu.imu_frequency = frequency_tracker::FrequencyTracker::new(
@@ -1103,7 +1118,7 @@ impl FloatOutBoyPackageState {
         start
     }
 
-    pub(crate) fn recalibrate_imu_frequency(
+    fn recalibrate_imu_frequency(
         &mut self,
         configured: vescpkg_rs::SampleRate,
         now: SystemInstant,

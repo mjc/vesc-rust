@@ -169,6 +169,46 @@ fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init
 }
 
 #[test]
+fn main_distinguishes_repeated_frames_from_new_publications_at_the_same_tick() {
+    use crate::package::imu_callback::ImuToMainTelemetry;
+    let (shared, mut perms) = super::FloatOutBoyShared::from_state_with_imu_perms_for_test(
+        FloatOutBoyPackageState::default(),
+    );
+    let now = SystemInstant::from_ticks(0);
+    let rate = vescpkg_rs::SampleRate::from_hertz(400.0);
+    let pitch = Angle::from_degrees(5.0);
+    let frame = ImuToMainTelemetry {
+        published: true,
+        pitch,
+        imu_filter_frequency: rate,
+        ..ImuToMainTelemetry::default()
+    };
+    shared.with_state_mut(|state| {
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), None);
+        assert_eq!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+
+        shared.imu_to_main.write_ref(&mut perms.imu_tx, &frame);
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), Some(rate));
+        assert_eq!(state.all_data_payloads.pitch, pitch);
+
+        state.all_data_payloads.pitch = Angle::ZERO;
+        state.imu_timeout = super::ImuTimeoutTracker::Disabled;
+        let setting = vescpkg_rs::SampleRate::from_hertz(500.0);
+        assert_eq!(
+            state.refresh_imu_telemetry(&shared, Some(setting), now),
+            None
+        );
+        assert_eq!(state.all_data_payloads.pitch, Angle::ZERO);
+        assert_eq!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+
+        shared.imu_to_main.write_ref(&mut perms.imu_tx, &frame);
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), None);
+        assert_eq!(state.all_data_payloads.pitch, pitch);
+        assert_ne!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+    });
+}
+
+#[test]
 fn startup_ready_gate_does_not_engage_active_footpads_until_next_loop() {
     let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();

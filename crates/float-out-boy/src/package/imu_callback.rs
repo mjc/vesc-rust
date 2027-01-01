@@ -15,7 +15,6 @@ use crate::config::{
 };
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState};
-use core::num::NonZeroU32;
 use vescpkg_rs::{
     Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
     Frequency, HighResInstant, ImuReadSample, MahonyPitchGain, MahonyRollGain, MotorCurrent,
@@ -307,7 +306,7 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) last_sample_ticks: SystemInstant,
     pub(in crate::package) brake_timer_ticks: SystemInstant,
     pub(in crate::package) parking_brake_active: bool,
-    pub(in crate::package) sample_seq: u32,
+    pub(in crate::package) published: bool,
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
 
@@ -345,7 +344,6 @@ pub(in crate::package) struct ImuCore {
     last_tone_seq: u32,
     last_imu_rate_epoch: u32,
     last_imu_check_epoch: u32,
-    next_sample_seq: NonZeroU32,
 }
 
 impl ImuCore {
@@ -365,7 +363,6 @@ impl ImuCore {
                     },
                 }),
             },
-            next_sample_seq: NonZeroU32::MIN,
             balance_filter: filter,
             balance: LoopState::default(),
             motor_control: MotorControl::default(),
@@ -427,15 +424,12 @@ impl ImuCore {
     }
 
     fn telemetry_snapshot(
-        &mut self,
+        &self,
         last_sample_ticks: SystemInstant,
         balance_pitch: Angle,
         roll: Angle,
         pitch: Angle,
     ) -> ImuToMainTelemetry {
-        // Zero belongs to the initial, unpublished snapshot.
-        let seq = self.next_sample_seq;
-        self.next_sample_seq = seq.checked_add(1).unwrap_or(NonZeroU32::MIN);
         ImuToMainTelemetry {
             balance_current: self.balance.balance_current,
             booster_torque: self.balance.booster_torque,
@@ -449,7 +443,7 @@ impl ImuCore {
             last_sample_ticks,
             brake_timer_ticks: self.motor_control.brake_timer_ticks(),
             parking_brake_active: self.motor_control.parking_brake_active(),
-            sample_seq: seq.get(),
+            published: true,
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
     }

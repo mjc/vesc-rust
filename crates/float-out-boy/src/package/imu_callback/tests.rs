@@ -491,7 +491,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     state.refresh_idle_epoch(SystemInstant::from_ticks(10));
     let mut frame = ImuToMainTelemetry {
         balance_current: MotorCurrent::new(Current::from_amps(12.5)),
-        sample_seq: 1,
+        published: true,
         applied_balance_reset_epoch: 0,
         last_sample_ticks: SystemInstant::from_ticks(5),
         ..ImuToMainTelemetry::default()
@@ -525,7 +525,6 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     assert_eq!(new_epoch, 1);
 
     // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
-    frame.sample_seq = 2;
     frame.applied_balance_reset_epoch = 0;
     state.ingest_imu_telemetry(frame.published().unwrap());
     assert_f32_eq!(
@@ -538,7 +537,6 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     );
 
     // Once IMU publishes with the new epoch, its current is accepted again.
-    frame.sample_seq = 3;
     frame.applied_balance_reset_epoch = new_epoch;
     frame.balance_current = MotorCurrent::new(Current::from_amps(2.5));
     state.ingest_imu_telemetry(frame.published().unwrap());
@@ -575,19 +573,15 @@ fn inactive_ready_move_resets_integral_and_brakes_instead_of_driving() {
 }
 
 #[test]
-fn sequence_rollover_never_publishes_the_empty_imu_frame_marker() {
+fn published_at_tick_zero_is_distinct_from_the_initial_frame() {
+    assert!(ImuToMainTelemetry::default().published().is_none());
     let firmware = FirmwareTest::new();
-    let mut imu = ImuCore::new();
-    imu.next_sample_seq = core::num::NonZeroU32::MAX;
-    for expected in [u32::MAX, 1, 2] {
-        let frame = imu.run_control_sample_cached(
-            pitch_rate_imu_sample(),
-            Angle::ZERO,
-            Angle::ZERO,
-            firmware.motor(),
-            SystemInstant::from_ticks(0),
-        );
-        assert!(frame.published().is_some());
-        assert_eq!(frame.sample_seq, expected);
-    }
+    let frame = ImuCore::new().run_control_sample_cached(
+        pitch_rate_imu_sample(),
+        Angle::ZERO,
+        Angle::ZERO,
+        firmware.motor(),
+        SystemInstant::from_ticks(0),
+    );
+    assert!(frame.published().is_some());
 }
