@@ -419,12 +419,39 @@ impl DecimationMode {
     }
 }
 
+/// Every-N phase owned by the sample producer. Reset on recording start,
+/// retaining the phase when the interval changes within a recording.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SampleDecimator(u8);
+
+/// Timestamp selected by a producer for recording without a second decimation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DueSample(SystemInstant);
+
+impl SampleDecimator {
+    fn advance(&mut self, every: NonZeroU8) -> bool {
+        self.0 = self.0.wrapping_add(1);
+        if self.0 < every.get() {
+            return false;
+        }
+        self.0 = 0;
+        true
+    }
+
+    /// Select the Nth input before constructing its payload. Pass the result
+    /// to [`DataRecorder::record_due_with`] on the consumer side.
+    #[must_use]
+    pub fn select(&mut self, every: NonZeroU8, captured: SystemInstant) -> Option<DueSample> {
+        self.advance(every).then_some(DueSample(captured))
+    }
+}
+
 /// Fixed-record storage with sample-rate bookkeeping and every-N decimation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecimatedRecordRing<S, const RECORD_SIZE: usize> {
     records: FixedRecordRing<S, RECORD_SIZE>,
     decimation: DecimationMode,
-    decimation_counter: u8,
+    decimator: SampleDecimator,
     sample_rate_hz: NonZeroU16,
 }
 
@@ -434,21 +461,21 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DecimatedRecordRing<S, REC
         Self {
             records: FixedRecordRing::new(storage),
             decimation: DecimationMode::Auto(NonZeroU8::MIN),
-            decimation_counter: 0,
+            decimator: SampleDecimator(0),
             sample_rate_hz,
         }
     }
 
     /// Forget prior records, restart decimation, and replace the backing storage.
     pub fn replace_storage(&mut self, storage: S) {
-        self.decimation_counter = 0;
+        self.decimator = SampleDecimator::default();
         self.records.replace_storage(storage);
     }
 
     /// Forget prior records, restart decimation, and swap storage, returning the prior storage.
     #[must_use]
     pub fn swap_storage(&mut self, storage: S) -> S {
-        self.decimation_counter = 0;
+        self.decimator = SampleDecimator::default();
         self.records.swap_storage(storage)
     }
 
@@ -458,24 +485,19 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DecimatedRecordRing<S, REC
     where
         S: Default,
     {
-        self.decimation_counter = 0;
+        self.decimator = SampleDecimator::default();
         self.records.take_storage()
     }
 
     /// Forget prior records and restart the every-N sample counter.
     pub fn reset(&mut self) {
         self.records.clear();
-        self.decimation_counter = 0;
+        self.decimator = SampleDecimator::default();
     }
 
     /// Return whether the current input sample should be recorded.
     pub fn sample_due(&mut self) -> bool {
-        self.decimation_counter = self.decimation_counter.wrapping_add(1);
-        if self.decimation_counter < self.decimation.factor().get() {
-            return false;
-        }
-        self.decimation_counter = 0;
-        true
+        self.decimator.advance(self.decimation.factor())
     }
 
     /// Return the underlying backing storage length in bytes.
@@ -859,13 +881,25 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         captured: SystemInstant,
         encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
     ) -> bool {
-        if RECORD_SIZE < 4 {
+        if RECORD_SIZE < 4 || !self.state.is_recording() || !self.records.sample_due() {
             return false;
         }
+        self.record_due_with(DueSample(captured), encode)
+    }
+
+    /// Store a sample selected upstream. This preserves the timestamp and
+    /// active-recording checks without advancing the ring's local phase.
+    /// Use only one decimation owner per recording.
+    #[must_use]
+    pub fn record_due_with(
+        &mut self,
+        DueSample(captured): DueSample,
+        encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
+    ) -> bool {
         let RecordingState::Recording { last_timestamp } = self.state else {
             return false;
         };
-        if !self.records.sample_due() {
+        if RECORD_SIZE < 4 {
             return false;
         }
         let timestamp = if self.records.is_empty() {
@@ -1284,6 +1318,36 @@ mod tests {
         assert_eq!(recorder.state, RecordingState::Stopped);
         assert!(!recorder.flags().contains(DataRecorderFlags::RECORDING));
         assert!(!recorder.sample([0; 4]));
+    }
+
+    #[test]
+    fn producer_selection_matches_local_decimation_across_interval_changes() {
+        let mut local = DataRecorder::<[u8; 24], 6>::new([0; 24], NonZeroU16::MIN);
+        local.start();
+        let mut queued = local;
+        let mut phase = SampleDecimator::default();
+        for interval in [3, 3, 2, 2, 2, 1, 4, 4, 4, 4] {
+            let every = NonZeroU8::new(interval).unwrap();
+            local.records_mut().set_decimation(every);
+            queued.records_mut().set_decimation(every);
+            let now = SystemInstant::from_ticks(1);
+            let encode = |out: &mut [u8; 6]| out[4..].fill(interval);
+            assert_eq!(
+                local.sample_with(now, encode),
+                phase
+                    .select(every, now)
+                    .is_some_and(|due| queued.record_due_with(due, encode))
+            );
+            assert_eq!(local.records().len(), queued.records().len());
+        }
+        for i in 0..local.records().len() {
+            assert_eq!(local.records().get(i), queued.records().get(i));
+        }
+        queued.stop();
+        let due = phase
+            .select(NonZeroU8::MIN, SystemInstant::from_ticks(2))
+            .unwrap();
+        assert!(!queued.record_due_with(due, |_| panic!("stopped")));
     }
 
     #[test]

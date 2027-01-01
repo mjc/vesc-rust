@@ -150,7 +150,23 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
     /// already active on this queue (for example, from crossed tokens sharing
     /// the same tag `P`), or [`SpscPushError::Full`] if all `N` slots are
     /// occupied.
-    pub fn push(&self, _tx: &mut ProducerPerm<P>, item: T) -> Result<(), SpscPushError<T>> {
+    pub fn push(&self, tx: &mut ProducerPerm<P>, item: T) -> Result<(), SpscPushError<T>> {
+        self.push_using(tx, item, core::convert::identity)
+    }
+
+    /// Build and publish an item only after claiming a free slot. Returns
+    /// false without calling the factory on contention or a full queue.
+    #[must_use]
+    pub fn push_with(&self, tx: &mut ProducerPerm<P>, make: impl FnOnce() -> T) -> bool {
+        self.push_using(tx, make, |factory| factory()).is_ok()
+    }
+
+    fn push_using<I>(
+        &self,
+        _tx: &mut ProducerPerm<P>,
+        item: I,
+        build: impl FnOnce(I) -> T,
+    ) -> Result<(), SpscPushError<I>> {
         if !self.producing.try_claim() {
             return Err(SpscPushError::Contended(item));
         }
@@ -162,6 +178,7 @@ impl<T, const N: usize, P, C> SpscQueue<T, N, P, C> {
             return Err(SpscPushError::Full(item));
         }
 
+        let item = build(item);
         let slot = tail & (N - 1);
         // SAFETY: `new_parts` guarantees `N` is a power of two `<= usize::MAX / 2`,
         // so `slot < N` and wrapping `usize` counters preserve disjointness mod `N`.
@@ -485,6 +502,19 @@ mod tests {
         assert!(drop_queue.push(&mut dtx, ZstDrop).is_ok());
         drop(drop_queue);
         assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn lazy_push_constructs_only_for_a_free_claimed_slot() {
+        let (queue, mut tx, mut rx) = SpscQueue::<u32, 1>::new_parts();
+        queue.producing.set();
+        assert!(!queue.push_with(&mut tx, || panic!("busy")));
+        queue.producing.clear();
+        assert!(queue.push_with(&mut tx, || 7));
+        assert!(!queue.push_with(&mut tx, || panic!("full")));
+        assert_eq!(queue.pop(&mut rx), Some(7));
+        assert!(queue.push_with(&mut tx, || 9));
+        assert_eq!(queue.pop(&mut rx), Some(9));
     }
 
     #[test]
