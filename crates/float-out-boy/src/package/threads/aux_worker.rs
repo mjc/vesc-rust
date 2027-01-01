@@ -2,6 +2,7 @@
 
 use super::AuxLedState;
 use crate::config::decode_led_update_into;
+use crate::leds::LedRunState;
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
@@ -9,7 +10,6 @@ use crate::leds::{
 use crate::package::FloatOutBoyShared;
 use crate::package::state::{AuxWorkerSeed, snapshot_motor_config};
 use crate::package::state::{InternalLedStepOutcome, LedFramePhase};
-use crate::protocol::FloatOutBoyRunState;
 use core::time::Duration;
 use vescpkg_rs::FirmwareThreads;
 use vescpkg_rs::{Firmware, FirmwareEffects, SystemInstant, ThreadPriority};
@@ -86,18 +86,16 @@ pub(super) fn read_led_frame(
     shared: &FloatOutBoyShared,
     mail: &AuxLedState,
     firmware: Firmware,
-) -> Option<FloatOutBoyLedUpdate> {
+) -> Option<FloatOutBoyLedUpdate<LedRunState>> {
     let mut ride = core::mem::MaybeUninit::uninit();
     let (data, _) = shared.ride_telemetry.read_into_uninit(&mut ride)?;
     let ride_state = data.ride_state();
-    if ride_state.run_state() == FloatOutBoyRunState::Startup {
-        return None;
-    }
+    let run_state = LedRunState::new(ride_state.run_state())?;
     let telemetry = firmware.telemetry();
     let (motor_current_saturation, battery_current_saturation) =
         data.current_saturations(mail.motor_limits, mail.battery_limits);
     Some(FloatOutBoyLedUpdate {
-        run_state: ride_state.run_state(),
+        run_state,
         mode: ride_state.mode(),
         travel_direction: if ride_state.darkride().is_active() {
             FloatOutBoyLedTravelDirection::Reversed

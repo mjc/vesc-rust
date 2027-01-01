@@ -1,6 +1,6 @@
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedUpdate,
-    FloatOutBoyLedsConfig,
+    FloatOutBoyLedsConfig, LedRunState,
 };
 #[cfg(test)]
 use vescpkg_rs::FirmwareMotorTelemetry;
@@ -222,29 +222,28 @@ impl FloatOutBoyInternalLedOwner {
         &mut self,
         confirmation: Option<SystemInstant>,
         phase: LedFramePhase,
-        read: impl FnOnce() -> Option<(FloatOutBoyLedUpdate, VescSeconds)>,
+        read: impl FnOnce() -> Option<(FloatOutBoyLedUpdate<LedRunState>, VescSeconds)>,
     ) {
         #[cfg(test)]
         {
             self.last_step_painted = false;
         }
-        let Some(active_strip) = self.driver.active_strip() else {
-            return;
-        };
-        let renderer = &mut self.renderer;
-        if let Some(timestamp) = confirmation {
-            renderer.force_confirmation(timestamp.since_wrap().as_vesc_seconds());
-        }
-        // Wait one worker tick after opening so the initial off frame latches.
-        if renderer.needs_frame(&self.config)
-            && let Some((input, now)) = read()
-            && renderer.update_active(&self.config, &input, now)
-            && phase == LedFramePhase::Draw
-            && active_strip.render(renderer)
-        {
-            #[cfg(test)]
+        if let Some(active_strip) = self.driver.active_strip() {
+            let renderer = &mut self.renderer;
+            if let Some(timestamp) = confirmation {
+                renderer.force_confirmation(timestamp.since_wrap().as_vesc_seconds());
+            }
+            if renderer.needs_frame(&self.config)
+                && let Some((input, now)) = read()
             {
-                self.last_step_painted = true;
+                renderer.update_active(&self.config, &input, now);
+                // The initial off frame must latch before the first draw.
+                if phase == LedFramePhase::Draw && active_strip.render(renderer) {
+                    #[cfg(test)]
+                    {
+                        self.last_step_painted = true;
+                    }
+                }
             }
         }
     }
@@ -337,7 +336,11 @@ impl FloatOutBoyInternalLedOwner {
                 } else {
                     LedFramePhase::Draw
                 },
-                || input.map(|frame| (frame, VescSeconds::from_seconds(current_time))),
+                || {
+                    input
+                        .and_then(FloatOutBoyLedUpdate::active)
+                        .map(|frame| (frame, VescSeconds::from_seconds(current_time)))
+                },
             );
         }
 

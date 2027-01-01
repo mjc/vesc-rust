@@ -161,7 +161,7 @@ pub struct FloatOutBoyLedStripFrame {
     pub(super) pixels: [LedPixel; MAX_LED_STRIP_PIXELS],
 }
 
-struct NonEmptyStrip<'a> {
+pub(super) struct NonEmptyStrip<'a> {
     frame: &'a mut FloatOutBoyLedStripFrame,
     count: NonZeroU8,
 }
@@ -210,7 +210,7 @@ impl FloatOutBoyLedStripFrame {
     }
 
     #[inline]
-    fn non_empty_strip(&mut self) -> Option<NonEmptyStrip<'_>> {
+    pub(super) fn non_empty_strip(&mut self) -> Option<NonEmptyStrip<'_>> {
         Some(NonEmptyStrip {
             count: NonZeroU8::new(self.count)?,
             frame: self,
@@ -249,39 +249,6 @@ impl FloatOutBoyLedStripFrame {
         self.pixels.get_mut(..len).unwrap_or_default()
     }
 
-    pub(super) fn render_footpads_q8(
-        &mut self,
-        left_q8: u16,
-        right_q8: u16,
-        reverse_roles: bool,
-        brightness: u16,
-        blend: u16,
-    ) {
-        let Some(strip) = self.non_empty_strip() else {
-            return;
-        };
-        let (left_q8, right_q8) = if reverse_roles {
-            (right_q8, left_q8)
-        } else {
-            (left_q8, right_q8)
-        };
-        let eff_blend = blend.min(left_q8.max(right_q8));
-        let footpads = Footpads::new(
-            q8_to_u8(left_q8),
-            q8_to_u8(right_q8),
-            Color::from_wwrrggbb(COLOR_FOOTPAD),
-        )
-        .with_inner_dim();
-        for (idx, slot) in strip.frame.pixels_mut().iter_mut().enumerate() {
-            let color = footpads.sample(PixelContext {
-                pos: idx.to_le_bytes()[0],
-                len: strip.count.get(),
-                phase: 0,
-            });
-            *slot = blend_pixel_q8(*slot, color.to_wwrrggbb(), brightness, eff_blend);
-        }
-    }
-
     /// Paint one status progress bar over this strip using Q8.8 fixed-point.
     #[cfg(test)]
     pub(super) fn render_status_progress(
@@ -293,81 +260,16 @@ impl FloatOutBoyLedStripFrame {
         brightness: u16,
         blend: u16,
     ) {
-        self.render_status_progress_raw(
-            f32::from(self.count) * value.as_ratio(),
-            color,
-            red_end_count,
-            reverse,
-            brightness,
-            blend,
-        );
-    }
-
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(super) fn render_status_progress_raw(
-        &mut self,
-        progress: f32,
-        color: LedPixel,
-        red_end_count: u8,
-        reverse: bool,
-        brightness: u16,
-        blend: u16,
-    ) {
-        let count = self.count;
-        let q8 = crate::protocol::saturating_trunc_f32_to_u32(progress * 256.0);
-        let [frac, offset, ..] = q8.to_le_bytes();
-        // Leading pixel is scaled to 70% (`179 / 256`) of its fractional fill.
-        let remaining = mul_q8(u16::from(frac), 179);
-        let red_offset = count.saturating_sub(red_end_count);
-
-        for index in 0..count {
-            let (target, dim) = if index <= offset {
-                let target = if index >= red_offset {
-                    COLOR_RED_BAR
-                } else {
-                    color
-                };
-                (target, if index == offset { remaining } else { Q8_ONE })
-            } else {
-                (0, Q8_ONE)
-            };
-            self.render_pixel_q8(
-                map_strip_index(usize::from(index), usize::from(count), reverse),
-                target,
-                mul_q8(brightness, dim),
+        if let Some(mut strip) = self.non_empty_strip() {
+            strip.render_status_progress_raw(
+                f32::from(strip.count()) * value.as_ratio(),
+                color,
+                red_end_count,
+                reverse,
+                brightness,
                 blend,
             );
         }
-    }
-
-    pub(super) fn render_battery_status(
-        &mut self,
-        battery: f32,
-        red_count: u8,
-        reverse: bool,
-        current_time: f32,
-        brightness: u16,
-        blend: u16,
-    ) {
-        let progress = f32::from(self.count) * battery;
-        let color = if progress <= f32::from(red_count) {
-            COLOR_RED_BAR
-        } else {
-            COLOR_BATTERY
-        };
-        self.render_status_progress_raw(progress, color, 0, reverse, brightness, blend);
-
-        if self.count == 0 || progress > 1.0 {
-            return;
-        }
-        let index = if reverse {
-            usize::from(self.count.saturating_sub(1))
-        } else {
-            0
-        };
-        // 0.15 + 0.85 * wave in Q0.8 => 38 + mul_q8(218, wave)
-        let blink = 38_u16.wrapping_add(mul_q8(218, smooth_wave_q8(current_time * 2.0)));
-        self.render_pixel_q8(index, COLOR_LOW_BATTERY, mul_q8(brightness, blink), blend);
     }
 
     /// Paint Refloat's disabled red pulse.
@@ -378,100 +280,15 @@ impl FloatOutBoyLedStripFrame {
         }
     }
 
-    /// Paint Refloat's status-confirm pulse over this strip using integer fixed-point math.
-    pub(super) fn render_confirmation_q8(&mut self, brightness: u16, progress: f32) {
-        let Some(mut strip) = self.non_empty_strip() else {
-            return;
-        };
-        let p_q10 = u32::from(ratio_f32_to_q8(progress)) << 2;
-        let blend_raw = (p_q10.min(1024_u32.saturating_sub(p_q10)).wrapping_mul(17) >> 2).min(256);
-        let shifted = p_q10.saturating_sub(61).min(963);
-        let pulse_lin = shifted
-            .min(963_u32.saturating_sub(shifted))
-            .wrapping_mul(817)
-            >> 8;
-        let pulse_tri = pulse_lin.min(2048_u32.saturating_sub(pulse_lin));
-        let pulse = (pulse_tri.wrapping_mul(pulse_tri).wrapping_add(2048)) >> 12;
-
-        let len_q8 = u32::from(strip.count.get()) << 8;
-        // `0.1 + 0.275 * (1 - pulse) = 0.375 - 0.275 * pulse` (`3/8` exact, `282/1024 = 0.2754`).
-        let offset_q8 = ((len_q8.wrapping_mul(3)) >> 3)
-            .saturating_sub(((len_q8.wrapping_mul(282) >> 10).wrapping_mul(pulse)) >> 8);
-        let [b0, b1, ..] = blend_raw.to_le_bytes();
-        strip.render_feathered_pulse_q8(
-            offset_q8,
-            Q8_ONE,
-            0,
-            COLOR_CONFIRM,
-            brightness,
-            u16::from_le_bytes([b0, b1]),
-        );
-    }
-
-    /// Render one bar animation using Q0.8 SWAR color math and HSV rainbows.
-    #[cfg_attr(target_arch = "arm", inline(never))]
     pub(super) fn render_bar_q8(
         &mut self,
         bar: &FloatOutBoyLedBarConfig,
-        brightness_q8: u16,
+        brightness: u16,
         time: f32,
     ) {
-        let Some(mut strip) = self.non_empty_strip() else {
-            return;
-        };
-        let time = time * bar.speed();
-        let primary = color_pixel(bar.primary_color);
-        let secondary = color_pixel(bar.secondary_color);
-        let target = match bar.animation_mode {
-            FloatOutBoyLedAnimationMode::Felony => {
-                return strip.render_felony(primary, secondary, brightness_q8, time);
-            }
-            FloatOutBoyLedAnimationMode::RainbowCycle => {
-                let step = crate::protocol::saturating_trunc_f32_to_u32(time * 10.0)
-                    .rem_const::<10>()
-                    .to_le_bytes()[0];
-                refloat_hue_to_pixel(step.wrapping_mul(25))
-            }
-            FloatOutBoyLedAnimationMode::RainbowFade => {
-                let hue =
-                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
-                refloat_hue_to_pixel(hue)
-            }
-            FloatOutBoyLedAnimationMode::RainbowRoll => {
-                let offset =
-                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
-                let count = NonZeroU32::from(strip.count);
-                for index in 0..strip.count.get() {
-                    let delta = (u32::from(index).wrapping_mul(255) / count).to_le_bytes()[0];
-                    let hue = offset.wrapping_add(delta);
-                    strip.frame.render_pixel_q8(
-                        usize::from(index),
-                        refloat_hue_to_pixel(hue),
-                        brightness_q8,
-                        Q8_ONE,
-                    );
-                }
-                return;
-            }
-            FloatOutBoyLedAnimationMode::Pulse => {
-                return strip.render_pulse_shape(primary, secondary, brightness_q8, time, false);
-            }
-            FloatOutBoyLedAnimationMode::KnightRider => {
-                return strip.render_knight_rider(primary, secondary, brightness_q8, time);
-            }
-            FloatOutBoyLedAnimationMode::Solid => primary,
-            FloatOutBoyLedAnimationMode::Fade => {
-                blend_colors_q8(secondary, primary, smooth_wave_q8(time))
-            }
-            FloatOutBoyLedAnimationMode::Strobe => {
-                if crate::protocol::saturating_trunc_f32_to_u32(time) & 1 != 0 {
-                    secondary
-                } else {
-                    primary
-                }
-            }
-        };
-        self.render_target_q8(target, brightness_q8, Q8_ONE);
+        if let Some(mut strip) = self.non_empty_strip() {
+            strip.render_bar_q8(bar, brightness, time);
+        }
     }
 
     /// Render one transition over the existing source frame.
@@ -581,6 +398,197 @@ impl FloatOutBoyLedStripFrame {
 }
 
 impl NonEmptyStrip<'_> {
+    pub(super) const fn count(&self) -> u8 {
+        self.count.get()
+    }
+
+    pub(super) fn fade_to_black(&mut self, brightness: u16, blend: u16) {
+        self.frame.render_target_q8(0, brightness, blend);
+    }
+
+    pub(super) fn render_footpads_q8(
+        &mut self,
+        left_q8: u16,
+        right_q8: u16,
+        reverse_roles: bool,
+        brightness: u16,
+        blend: u16,
+    ) {
+        let (left_q8, right_q8) = if reverse_roles {
+            (right_q8, left_q8)
+        } else {
+            (left_q8, right_q8)
+        };
+        let eff_blend = blend.min(left_q8.max(right_q8));
+        let footpads = Footpads::new(
+            q8_to_u8(left_q8),
+            q8_to_u8(right_q8),
+            Color::from_wwrrggbb(COLOR_FOOTPAD),
+        )
+        .with_inner_dim();
+        for (idx, slot) in self.frame.pixels_mut().iter_mut().enumerate() {
+            let color = footpads.sample(PixelContext {
+                pos: idx.to_le_bytes()[0],
+                len: self.count.get(),
+                phase: 0,
+            });
+            *slot = blend_pixel_q8(*slot, color.to_wwrrggbb(), brightness, eff_blend);
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn render_status_progress_raw(
+        &mut self,
+        progress: f32,
+        color: LedPixel,
+        red_end_count: u8,
+        reverse: bool,
+        brightness: u16,
+        blend: u16,
+    ) {
+        let count = self.count.get();
+        let q8 = crate::protocol::saturating_trunc_f32_to_u32(progress * 256.0);
+        let [frac, offset, ..] = q8.to_le_bytes();
+        // Leading pixel is scaled to 70% (`179 / 256`) of its fractional fill.
+        let remaining = mul_q8(u16::from(frac), 179);
+        let red_offset = count.saturating_sub(red_end_count);
+
+        for index in 0..count {
+            let (target, dim) = if index <= offset {
+                let target = if index >= red_offset {
+                    COLOR_RED_BAR
+                } else {
+                    color
+                };
+                (target, if index == offset { remaining } else { Q8_ONE })
+            } else {
+                (0, Q8_ONE)
+            };
+            self.frame.render_pixel_q8(
+                map_strip_index(usize::from(index), usize::from(count), reverse),
+                target,
+                mul_q8(brightness, dim),
+                blend,
+            );
+        }
+    }
+
+    pub(super) fn render_battery_status(
+        &mut self,
+        battery: f32,
+        red_count: u8,
+        reverse: bool,
+        current_time: f32,
+        brightness: u16,
+        blend: u16,
+    ) {
+        let progress = f32::from(self.count.get()) * battery;
+        let color = if progress <= f32::from(red_count) {
+            COLOR_RED_BAR
+        } else {
+            COLOR_BATTERY
+        };
+        self.render_status_progress_raw(progress, color, 0, reverse, brightness, blend);
+
+        if progress <= 1.0 {
+            let index = map_strip_index(0, usize::from(self.count()), reverse);
+            // 0.15 + 0.85 * wave in Q0.8 => 38 + mul_q8(218, wave)
+            let blink = 38_u16.wrapping_add(mul_q8(218, smooth_wave_q8(current_time * 2.0)));
+            self.frame
+                .render_pixel_q8(index, COLOR_LOW_BATTERY, mul_q8(brightness, blink), blend);
+        }
+    }
+
+    /// Paint Refloat's status-confirm pulse over this strip using integer fixed-point math.
+    pub(super) fn render_confirmation_q8(&mut self, brightness: u16, progress: f32) {
+        let p_q10 = u32::from(ratio_f32_to_q8(progress)) << 2;
+        let blend_raw = (p_q10.min(1024_u32.saturating_sub(p_q10)).wrapping_mul(17) >> 2).min(256);
+        let shifted = p_q10.saturating_sub(61).min(963);
+        let pulse_lin = shifted
+            .min(963_u32.saturating_sub(shifted))
+            .wrapping_mul(817)
+            >> 8;
+        let pulse_tri = pulse_lin.min(2048_u32.saturating_sub(pulse_lin));
+        let pulse = (pulse_tri.wrapping_mul(pulse_tri).wrapping_add(2048)) >> 12;
+
+        let len_q8 = u32::from(self.count.get()) << 8;
+        // `0.1 + 0.275 * (1 - pulse) = 0.375 - 0.275 * pulse` (`3/8` exact, `282/1024 = 0.2754`).
+        let offset_q8 = ((len_q8.wrapping_mul(3)) >> 3)
+            .saturating_sub(((len_q8.wrapping_mul(282) >> 10).wrapping_mul(pulse)) >> 8);
+        let [b0, b1, ..] = blend_raw.to_le_bytes();
+        self.render_feathered_pulse_q8(
+            offset_q8,
+            Q8_ONE,
+            0,
+            COLOR_CONFIRM,
+            brightness,
+            u16::from_le_bytes([b0, b1]),
+        );
+    }
+
+    /// Render one bar animation using Q0.8 SWAR color math and HSV rainbows.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn render_bar_q8(
+        &mut self,
+        bar: &FloatOutBoyLedBarConfig,
+        brightness_q8: u16,
+        time: f32,
+    ) {
+        let time = time * bar.speed();
+        let primary = color_pixel(bar.primary_color);
+        let secondary = color_pixel(bar.secondary_color);
+        let target = match bar.animation_mode {
+            FloatOutBoyLedAnimationMode::Felony => {
+                return self.render_felony(primary, secondary, brightness_q8, time);
+            }
+            FloatOutBoyLedAnimationMode::RainbowCycle => {
+                let step = crate::protocol::saturating_trunc_f32_to_u32(time * 10.0)
+                    .rem_const::<10>()
+                    .to_le_bytes()[0];
+                refloat_hue_to_pixel(step.wrapping_mul(25))
+            }
+            FloatOutBoyLedAnimationMode::RainbowFade => {
+                let hue =
+                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
+                refloat_hue_to_pixel(hue)
+            }
+            FloatOutBoyLedAnimationMode::RainbowRoll => {
+                let offset =
+                    crate::protocol::saturating_trunc_f32_to_u32(time * 256.0).to_le_bytes()[0];
+                let count = NonZeroU32::from(self.count);
+                for index in 0..self.count.get() {
+                    let delta = (u32::from(index).wrapping_mul(255) / count).to_le_bytes()[0];
+                    let hue = offset.wrapping_add(delta);
+                    self.frame.render_pixel_q8(
+                        usize::from(index),
+                        refloat_hue_to_pixel(hue),
+                        brightness_q8,
+                        Q8_ONE,
+                    );
+                }
+                return;
+            }
+            FloatOutBoyLedAnimationMode::Pulse => {
+                return self.render_pulse_shape(primary, secondary, brightness_q8, time, false);
+            }
+            FloatOutBoyLedAnimationMode::KnightRider => {
+                return self.render_knight_rider(primary, secondary, brightness_q8, time);
+            }
+            FloatOutBoyLedAnimationMode::Solid => primary,
+            FloatOutBoyLedAnimationMode::Fade => {
+                blend_colors_q8(secondary, primary, smooth_wave_q8(time))
+            }
+            FloatOutBoyLedAnimationMode::Strobe => {
+                if crate::protocol::saturating_trunc_f32_to_u32(time) & 1 != 0 {
+                    secondary
+                } else {
+                    primary
+                }
+            }
+        };
+        self.frame.render_target_q8(target, brightness_q8, Q8_ONE);
+    }
+
     fn render_feathered_pulse_q8(
         &mut self,
         offset_q8: u32,
@@ -713,7 +721,7 @@ mod tests {
         let mut frame = FloatOutBoyLedStripFrame::new(0);
         frame.pixels.fill(0x1234_5678);
         let before = frame.pixels;
-        frame.render_footpads_q8(Q8_ONE, Q8_ONE, false, Q8_ONE, Q8_ONE);
+        assert!(frame.non_empty_strip().is_none());
         frame.render_cipher(
             super::FloatOutBoyLedTransition::Cipher,
             1.0,
@@ -724,8 +732,6 @@ mod tests {
             COLOR_RED,
         );
         frame.render_disabled_q8(Q8_ONE, 1.0);
-        frame.render_confirmation_q8(Q8_ONE, 0.5);
-        frame.render_battery_status(0.0, 0, false, 0.5, Q8_ONE, Q8_ONE);
         assert_eq!(frame.pixels, before);
     }
 
@@ -734,7 +740,10 @@ mod tests {
         let mut frame = FloatOutBoyLedStripFrame::new(1);
         frame.render_disabled_q8(Q8_ONE, 4.0);
         assert_eq!(frame.pixels(), [COLOR_RED]);
-        frame.render_confirmation_q8(Q8_ONE, 0.5);
+        frame
+            .non_empty_strip()
+            .expect("one pixel")
+            .render_confirmation_q8(Q8_ONE, 0.5);
         assert_eq!(frame.pixels(), [COLOR_CONFIRM]);
     }
 }

@@ -1177,6 +1177,17 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
 }
 
 #[test]
+fn led_frame_excludes_startup_but_preserves_disabled_pulses() {
+    let fw = FirmwareTest::new();
+    for state in [FloatOutBoyRunState::Startup, FloatOutBoyRunState::Disabled] {
+        let shared = FloatOutBoyShared::from_state_for_test(board(state, FloatOutBoyMode::Normal));
+        let mail = shared.main_to_aux.read().unwrap();
+        let frame = super::aux_worker::read_led_frame(&shared, &mail, *fw.firmware());
+        assert_eq!(frame.is_some(), state == FloatOutBoyRunState::Disabled);
+    }
+}
+
+#[test]
 fn led_mailbox_only_publishes_commands_and_changed_limits() {
     let fw = FirmwareTest::new();
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
