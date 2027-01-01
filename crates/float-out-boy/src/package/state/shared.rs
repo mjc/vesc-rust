@@ -145,10 +145,8 @@ pub struct FloatOutBoyShared {
         vescpkg_rs::Seqlock<imu_callback::ImuToMainTelemetry, imu_callback::ImuToMainTag>,
     pub(in crate::package) ride_telemetry:
         vescpkg_rs::Seqlock<RideTelemetrySnapshot, MainWriterTag>,
-    pub(in crate::package) active_config: vescpkg_rs::Seqlock<
-        vescpkg_rs::PackedWords<{ custom_config::CONFIG_SEQLOCK_WORDS }>,
-        MainWriterTag,
-    >,
+    pub(in crate::package) active_config:
+        vescpkg_rs::Seqlock<[u8; FLOAT_OUT_BOY_CONFIG_LEN], MainWriterTag>,
     pub(in crate::package) pending_config: custom_config::PendingConfigMailbox,
     pub(in crate::package) alerts_history:
         vescpkg_rs::Seqlock<vescpkg_rs::FirmwareFaultHistory<20>, MainWriterTag>,
@@ -381,13 +379,9 @@ impl FloatOutBoyShared {
         state: &mut FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
     ) {
-        let mut words = vescpkg_rs::PackedWords::<{ custom_config::CONFIG_SEQLOCK_WORDS }>::ZERO;
-        words.with_bytes_le_mut(|bytes| {
-            if let Some(image) = bytes.first_chunk_mut::<FLOAT_OUT_BOY_CONFIG_LEN>() {
-                state.config.encode_into_bytes(image);
-            }
-        });
-        self.active_config.write_ref(perm, &words);
+        let mut image = [0; FLOAT_OUT_BOY_CONFIG_LEN];
+        state.config.encode_into_bytes(&mut image);
+        self.active_config.write_ref(perm, &image);
         state.active_config_dirty = false;
     }
 

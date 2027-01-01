@@ -1141,6 +1141,15 @@ pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
 }
 
 impl WireField {
+    fn read(self, bytes: &mut impl Iterator<Item = u8>) -> Option<u16> {
+        let first = bytes.next()?;
+        Some(if self.wire_len() == 1 {
+            u16::from(first)
+        } else {
+            u16::from_be_bytes([first, bytes.next()?])
+        })
+    }
+
     const fn wire_len(self) -> usize {
         match self {
             Self::I16Div1
@@ -1486,7 +1495,9 @@ impl FloatOutBoyConfig {
     }
 
     #[inline]
-    pub(crate) fn parse_serialized(bytes: &[u8]) -> Option<(Self, BmsConfig)> {
+    pub(crate) fn parse_serialized(
+        bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    ) -> Option<(Self, BmsConfig)> {
         let mut cfg = Self::ZEROED;
         let bms = cfg.parse_into_staging(bytes)?;
         Some((cfg, bms))
@@ -1535,26 +1546,39 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn decode_region(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN], section: ConfigSection) {
-        let (schema, mut cursor) = match section {
-            ConfigSection::Control | ConfigSection::Tune => (&HEAD_SCHEMA[..], WireCursor::HEAD),
-            ConfigSection::Tail => (&TAIL_SCHEMA[..], WireCursor::TAIL),
+        let (schema, mut cursor, bytes) = match section {
+            ConfigSection::Control | ConfigSection::Tune => (
+                &HEAD_SCHEMA[..],
+                WireCursor::HEAD,
+                &raw[HEAD_OFFSET..HEAD_END],
+            ),
+            ConfigSection::Tail => (
+                &TAIL_SCHEMA[..],
+                WireCursor::TAIL,
+                &raw[TAIL_OFFSET..TAIL_END],
+            ),
         };
-        for &field in schema {
+        // Schema lengths are checked at compile time. Consume every field,
+        // including those skipped when restoring only the tune.
+        let mut bytes = bytes.iter().copied();
+        let fields = schema
+            .iter()
+            .map_while(|&field| Some((field, field.read(&mut bytes)?)));
+        for (field, value) in fields {
             let start = cursor.offset;
             let slot = cursor.advance(field);
             if section.includes(start) {
-                self.decode_slot(slot, raw.get(start..cursor.offset).unwrap_or_default());
+                self.set_slot_raw(slot, value);
             }
         }
-    }
-
-    fn decode_slot(&mut self, slot: ConfigWireSlot, bytes: &[u8]) {
-        let value = match bytes {
-            [one] => u16::from(*one),
-            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
-            _ => return,
-        };
-        self.set_slot_raw(slot, value);
+        debug_assert_eq!(
+            cursor.offset,
+            if matches!(section, ConfigSection::Tail) {
+                TAIL_END
+            } else {
+                HEAD_END
+            }
+        );
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -1591,8 +1615,10 @@ impl FloatOutBoyConfig {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(crate) fn parse_into_staging(&mut self, bytes: &[u8]) -> Option<BmsConfig> {
-        let raw = <&[u8; FLOAT_OUT_BOY_CONFIG_LEN]>::try_from(bytes).ok()?;
+    pub(crate) fn parse_into_staging(
+        &mut self,
+        raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    ) -> Option<BmsConfig> {
         if !raw.starts_with(&FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES) {
             return None;
         }
@@ -3379,8 +3405,9 @@ mod native_config_tests {
     fn wire_field_codec_round_trips_all_values_bit_for_bit() {
         let mut cfg = FloatOutBoyConfig::ZEROED;
         let mut encoded = [0_u8; 2];
-        let mut round_trip = |field, src: &[u8], out: &mut [u8]| {
-            cfg.decode_slot(ConfigWireSlot { slot: 0, field }, src);
+        let mut round_trip = |field: WireField, src: &[u8], out: &mut [u8]| {
+            let value = field.read(&mut src.iter().copied()).unwrap();
+            cfg.set_slot_raw(ConfigWireSlot { slot: 0, field }, value);
             encode_region(&[field], &mut cfg.floats.iter(), &mut cfg.bytes.iter(), out).unwrap();
             cfg.floats[0]
         };

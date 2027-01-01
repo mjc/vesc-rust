@@ -1,5 +1,5 @@
 use super::*;
-use crate::package::{custom_config, imu_callback, test_support, threads};
+use crate::package::{imu_callback, test_support, threads};
 
 impl StartupSignal {
     pub(crate) const fn is_present(&self) -> bool {
@@ -48,21 +48,17 @@ impl FloatOutBoyShared {
         let ride = state.ride_telemetry_snapshot();
         let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
         state.config.encode_into_bytes(&mut raw);
-        let mut cfg_words =
-            vescpkg_rs::PackedWords::<{ custom_config::CONFIG_SEQLOCK_WORDS }>::ZERO;
-        cfg_words.pack_from(&raw);
-
         let (main_to_imu, mut main_tx) = vescpkg_rs::Seqlock::new_pair(fast);
         let (imu_to_main, imu_tx) =
             vescpkg_rs::Seqlock::new_pair(imu_callback::ImuToMainTelemetry::default());
         let (ride_telemetry, _) = vescpkg_rs::Seqlock::new_pair(ride);
-        let (active_config, _) = vescpkg_rs::Seqlock::new_pair(cfg_words);
+        let (active_config, _) = vescpkg_rs::Seqlock::new_pair(raw);
         let (alerts_history, _) = vescpkg_rs::Seqlock::new_pair(state.alert_tracker);
         let (main_to_aux, _) = vescpkg_rs::Seqlock::new_pair(threads::AuxLedState::default());
 
         main_to_imu.write_ref(&mut main_tx, &fast);
         ride_telemetry.write_ref(&mut main_tx, &ride);
-        active_config.write_ref(&mut main_tx, &cfg_words);
+        active_config.write_ref(&mut main_tx, &raw);
 
         let (aux_events, aux_event_tx, _aux_event_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (main_cmd_queue, main_cmd_tx, main_cmd_rx) = vescpkg_rs::SpscQueue::new_parts();
@@ -211,7 +207,12 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn seed_startup_config(&mut self, bytes: &[u8]) {
-        if self.config.parse_into_staging(bytes).is_some() {
+        if bytes
+            .try_into()
+            .ok()
+            .and_then(|raw| self.config.parse_into_staging(raw))
+            .is_some()
+        {
             self.finalize_startup_config();
         } else {
             self.startup = StartupConfig::Unloaded;

@@ -273,6 +273,8 @@ fn malformed_config_leaves_active_and_persisted_settings_untouched() {
     assert!(set_custom_config(&firmware, &mut state, &active));
     let writes = firmware.eeprom_write_count();
 
+    assert!(!set_custom_config(&firmware, &mut state, &active[..275]));
+    assert_eq!(state.serialized_config(), active);
     for (offset, value) in [(99, 3), (118, u8::MAX), (232, u8::MAX), (246, 2)] {
         let mut incoming = default_float_out_boy_config_bytes();
         incoming[offset] = value;

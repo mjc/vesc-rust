@@ -129,7 +129,10 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
         let ride = self.all_data_payloads.ride_state();
-        let Some((mut candidate, bms)) = validate_custom_config_candidate(config, ride.mode())
+        let Some((mut candidate, bms)) = config
+            .try_into()
+            .ok()
+            .and_then(|image| validate_custom_config_candidate(image, ride.mode()))
         else {
             return false;
         };
@@ -207,7 +210,6 @@ fn validate_custom_config_candidate_checks_mode_and_image_validity() {
 
     assert!(validate_custom_config_candidate(&valid, FloatOutBoyMode::Handtest).is_none());
     assert!(validate_custom_config_candidate(&valid, FloatOutBoyMode::Flywheel).is_none());
-    assert!(validate_custom_config_candidate(&valid[..275], FloatOutBoyMode::Normal).is_none());
 
     let mut bad_signature = valid;
     bad_signature[0] ^= 0xff;

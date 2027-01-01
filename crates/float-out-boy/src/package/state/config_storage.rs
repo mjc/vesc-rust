@@ -189,8 +189,9 @@ pub(super) fn load_persisted_config_into(
         .read_bytes_at(vescpkg_rs::EepromWordOffset::from_index(0), &mut image)
         .is_ok()
     {
-        if slot
-            .parse_into_staging(&image[..FLOAT_OUT_BOY_CONFIG_LEN])
+        if image
+            .first_chunk()
+            .and_then(|raw| slot.parse_into_staging(raw))
             .is_some()
         {
             (FloatOutBoyConfigLoadOutcome::Persisted, None)
@@ -301,7 +302,7 @@ impl<'s> NormalConfigTarget<'s> {
 }
 
 pub(in crate::package) fn validate_custom_config_candidate(
-    bytes: &[u8],
+    bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
     mode: FloatOutBoyMode,
 ) -> Option<(FloatOutBoyConfig, crate::config::BmsConfig)> {
     if mode != FloatOutBoyMode::Normal {
