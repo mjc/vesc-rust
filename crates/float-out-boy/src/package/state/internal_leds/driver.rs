@@ -225,11 +225,8 @@ fn encode(
             FloatOutBoyLedStripRole::Front => renderer.front_frame(),
             FloatOutBoyLedStripRole::Rear => renderer.rear_frame(),
         };
-        for index in 0..usize::from(strip.count.get()) {
-            let [w, r, g, b] = frame
-                .physical_pixel(index, strip.reversed)
-                .to_be_bytes()
-                .map(|c| vesc_math::scale_u8(c, c));
+        for pixel in frame.physical_pixels(usize::from(strip.count.get()), strip.reversed) {
+            let [w, r, g, b] = pixel.to_be_bytes().map(|c| vesc_math::scale_u8(c, c));
             match strip.color_order {
                 FloatOutBoyLedColorOrder::Grb => out.write_wire_bytes(&[g, r, b]),
                 FloatOutBoyLedColorOrder::Rgb => out.write_wire_bytes(&[r, g, b]),

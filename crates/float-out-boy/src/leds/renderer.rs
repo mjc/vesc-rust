@@ -363,20 +363,16 @@ impl FloatOutBoyLedRenderer {
         fade_q8: u16,
         on_front: bool,
     ) {
-        if on_front {
+        let (frame, brightness, blend_q8, idle_blend) = if on_front {
             let front_idle =
                 config.lifted.lights_off && current_time - self.status_on_front_idle_time > 3.0;
             self.status_on_front_idle_blend
                 .slew_toward(FadeUnit::from_bool(front_idle), FadeUnit::LED_STEP);
-        }
-
-        let (frame, brightness, blend_q8, idle_blend, reverse) = if on_front {
             (
                 &mut self.front,
                 self.front_brightness,
                 self.status_on_front_blend.to_q8(),
                 self.status_on_front_idle_blend,
-                true,
             )
         } else {
             (
@@ -384,7 +380,6 @@ impl FloatOutBoyLedRenderer {
                 self.status_brightness,
                 super::strip_frame::Q8_ONE,
                 self.idle_blend,
-                false,
             )
         };
         let eff_brightness = mul_q8(brightness.to_q8(), fade_q8);
@@ -405,7 +400,7 @@ impl FloatOutBoyLedRenderer {
                 frame.render_battery_status(
                     battery,
                     red_count,
-                    reverse,
+                    on_front,
                     current_time,
                     eff_brightness,
                     battery_blend_q8,
@@ -416,7 +411,7 @@ impl FloatOutBoyLedRenderer {
                     f32::from(frame.count) * utilization.0,
                     utilization.1,
                     red_count,
-                    reverse,
+                    on_front,
                     eff_brightness,
                     self.utilization_blend.to_q8(),
                 );
@@ -425,7 +420,7 @@ impl FloatOutBoyLedRenderer {
                 frame.render_footpads_q8(
                     self.left_sensor.to_q8(),
                     self.right_sensor.to_q8(),
-                    reverse,
+                    on_front,
                     eff_brightness,
                     blend_q8,
                 );

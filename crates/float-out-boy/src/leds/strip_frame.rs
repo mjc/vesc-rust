@@ -223,13 +223,24 @@ impl FloatOutBoyLedStripFrame {
         self.pixels.get(..self.len()).unwrap_or_default()
     }
 
-    /// Return one packed `0xWWRRGGBB` pixel in physical strip order, or `0` if out of bounds.
-    #[must_use]
-    pub(crate) fn physical_pixel(&self, index: usize, reversed: bool) -> LedPixel {
+    /// Emit the requested number of pixels in wire order, padding with black.
+    pub(crate) fn physical_pixels(
+        &self,
+        count: usize,
+        reversed: bool,
+    ) -> impl Iterator<Item = LedPixel> {
         let active = self.pixels();
-        active
-            .get(map_strip_index(index, active.len(), reversed))
-            .copied()
+        let first = map_strip_index(0, active.len(), reversed);
+        let step = if reversed { usize::MAX } else { 1 };
+        core::iter::successors(Some(first), move |i| Some(i.wrapping_add(step)))
+            .take(count)
+            .map(move |i| active.get(i).copied().unwrap_or(0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn physical_pixel(&self, index: usize, reversed: bool) -> LedPixel {
+        self.physical_pixels(self.len(), reversed)
+            .nth(index)
             .unwrap_or(0)
     }
 

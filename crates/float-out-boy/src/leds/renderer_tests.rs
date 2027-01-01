@@ -372,6 +372,9 @@ fn strip_frame_maps_logical_pixels_to_checked_physical_order() {
     assert!(set_logical_pixel(&mut frame, 0, red));
     assert!(set_logical_pixel(&mut frame, 2, blue));
     assert!(!set_logical_pixel(&mut frame, 3, red));
+    assert!(frame.physical_pixels(5, true).eq([blue, 0, red, 0, 0]));
+    assert!(frame.physical_pixels(2, true).eq([blue, 0]));
+    assert!(frame.physical_pixels(5, false).eq([red, 0, blue, 0, 0]));
     assert_eq!(frame.physical_pixel(0, true), blue);
     assert_eq!(frame.physical_pixel(1, true), 0);
     assert_eq!(frame.physical_pixel(2, true), red);
