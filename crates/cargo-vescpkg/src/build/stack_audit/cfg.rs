@@ -6,7 +6,7 @@ use super::super::BuildError;
 use super::DisassembledCallee;
 use super::parse::{
     BranchKind, InstructionKind, ItMask, ItSlot, OpInstruction, ParsedBranch, ParsedInstruction,
-    TableDispatchKind,
+    TableBase, TableDispatch, TableDispatchKind,
 };
 
 enum BranchEdge<'a> {
@@ -62,13 +62,13 @@ impl<'a> CfgSolver<'a> {
                         classify_branch(function_name, function_address, &addr_to_idx, branch)
                     });
                     let table_edges = match op.table_dispatch {
-                        Some(kind) => resolve_table_dispatch_targets(
+                        Some(dispatch) => resolve_table_dispatch_targets(
                             function_name,
                             idx,
                             instructions,
                             &addr_to_idx,
                             &literal_pool_addrs,
-                            kind,
+                            dispatch,
                         )?,
                         None => Vec::new(),
                     };
@@ -115,13 +115,32 @@ impl<'a> CfgSolver<'a> {
         Ok(())
     }
 
+    // Explicit entries must not bypass a register table's address calculation.
+    fn check_entry(&self, idx: usize) -> Result<(), BuildError> {
+        if let Some(TableDispatch {
+            base: TableBase::Register(_),
+            ..
+        }) = self.instructions[idx]
+            .as_op()
+            .and_then(|op| op.table_dispatch)
+        {
+            return Err(BuildError(format!(
+                "branch bypasses jump-table base setup in `{}`",
+                self.function_name
+            )));
+        }
+        Ok(())
+    }
+
     fn relax_outgoing(&mut self, idx: usize, depth_out: usize) -> Result<(), BuildError> {
         if let Some(BranchEdge::Intra(Some(target_idx))) = self.nodes[idx].edge {
+            self.check_entry(target_idx)?;
             self.relax(target_idx, depth_out)?;
         }
         let table_targets = self.nodes[idx].table_edges.len();
         for edge_pos in 0..table_targets {
             let target_idx = self.nodes[idx].table_edges[edge_pos];
+            self.check_entry(target_idx)?;
             self.relax(target_idx, depth_out)?;
         }
         Ok(())
@@ -197,6 +216,7 @@ impl<'a> CfgSolver<'a> {
     }
 
     fn solve(mut self, start_idx: usize) -> Result<(usize, Vec<DisassembledCallee>), BuildError> {
+        self.check_entry(start_idx)?;
         self.nodes[start_idx].depth_in = Some(0);
         self.queue.push_back(start_idx);
 
@@ -274,24 +294,52 @@ pub(super) fn solve_function_stack_cfg_from(
     CfgSolver::new(function_name, function_address, instructions)?.solve(start_idx)
 }
 
+fn register_table_base(prefix: &[ParsedInstruction], dispatch: u64, reg: u8) -> Option<u64> {
+    let (setup, before) = prefix.split_last()?;
+    let (dst, address) = setup.as_op()?.pc_relative?;
+    // Only an immediately preceding, unconditional wide instruction proves the base.
+    let predicated = before.iter().rev().take(4).enumerate().any(|(gap, insn)| {
+        matches!(insn.kind, InstructionKind::ItBlock(mask) if gap < mask.slots().len())
+    });
+    (dst == reg && setup.address?.checked_add(4)? == dispatch && !predicated).then_some(address)
+}
+
 fn resolve_table_dispatch_targets(
     function_name: &str,
     idx: usize,
     instructions: &[ParsedInstruction],
     addr_to_idx: &HashMap<u64, usize>,
     literal_pool_addrs: &HashSet<u64>,
-    kind: TableDispatchKind,
+    dispatch: TableDispatch,
 ) -> Result<Vec<usize>, BuildError> {
     let tbb_addr = instructions[idx].address.ok_or_else(|| {
         BuildError(format!(
             "missing instruction address for jump table in `{function_name}`"
         ))
     })?;
-    let table_base = tbb_addr + 4;
+    // TBB/TBH always branch relative to the unaligned dispatch PC, even
+    // when ADDW positioned the table elsewhere among literal pool entries.
+    let branch_base = tbb_addr
+        .checked_add(4)
+        .ok_or_else(|| BuildError("jump-table PC overflow".into()))?;
+    let table_base = match dispatch.base {
+        TableBase::Pc => branch_base,
+        TableBase::Register(reg) => register_table_base(&instructions[..idx], tbb_addr, reg)
+            .ok_or_else(|| {
+                BuildError(format!(
+                    "unproven jump-table base at {tbb_addr:#x} in `{function_name}`"
+                ))
+            })?,
+    };
+    let first = *addr_to_idx.get(&table_base).ok_or_else(|| {
+        BuildError(format!(
+            "missing jump-table data at {table_base:#x} in `{function_name}`"
+        ))
+    })?;
     let mut table_bytes = Vec::new();
     let mut expected_addr = table_base;
     let mut stopped_at_literal_pool = false;
-    for insn in &instructions[idx + 1..] {
+    for insn in &instructions[first..] {
         let data = insn.data_bytes();
         let Some(addr) = insn.address else {
             break;
@@ -305,7 +353,9 @@ fn resolve_table_dispatch_targets(
             stopped_at_literal_pool = true;
             break;
         }
-        expected_addr += u64::try_from(data.len()).unwrap_or(0);
+        expected_addr = expected_addr
+            .checked_add(u64::try_from(data.len()).unwrap_or(0))
+            .ok_or_else(|| BuildError("jump-table data address overflow".into()))?;
         table_bytes.extend_from_slice(data);
     }
     if table_bytes.is_empty() {
@@ -314,21 +364,65 @@ fn resolve_table_dispatch_targets(
         )));
     }
 
-    let deltas: Vec<u64> = match kind {
+    // Only inline tables can rule out zero as a real branch offset.
+    let deltas = table_deltas(
+        dispatch.kind,
+        &table_bytes,
+        table_base == branch_base,
+        stopped_at_literal_pool,
+        tbb_addr,
+        function_name,
+    )?;
+    if deltas.is_empty() {
+        return Err(BuildError(format!(
+            "empty jump table at {tbb_addr:#x} in `{function_name}`"
+        )));
+    }
+    let mut targets = Vec::new();
+    for delta in deltas {
+        let target_addr = branch_base
+            .checked_add(2 * delta)
+            .ok_or_else(|| BuildError("jump-table target overflow".into()))?;
+        let target_idx = addr_to_idx.get(&target_addr).copied().ok_or_else(|| {
+            BuildError(format!(
+                "unresolved jump-table target {target_addr:#x} in `{function_name}`"
+            ))
+        })?;
+        if instructions[target_idx].is_data() {
+            return Err(BuildError(format!(
+                "jump-table target {target_addr:#x} is data in `{function_name}`"
+            )));
+        }
+        if !targets.contains(&target_idx) {
+            targets.push(target_idx);
+        }
+    }
+    Ok(targets)
+}
+
+fn table_deltas(
+    kind: TableDispatchKind,
+    table_bytes: &[u8],
+    inline: bool,
+    stopped_at_literal_pool: bool,
+    tbb_addr: u64,
+    function_name: &str,
+) -> Result<Vec<u64>, BuildError> {
+    Ok(match kind {
         TableDispatchKind::Byte => {
             // Before a 4-byte-aligned literal pool, LLVM's ConstantIslandPass may
             // pad a `tbb` table with a 2-byte Thumb `nop` (`0xbf00` -> `[0x00, 0xbf]`).
-            let unpadded = if stopped_at_literal_pool {
-                match table_bytes.as_slice() {
+            let unpadded = if inline && stopped_at_literal_pool {
+                match table_bytes {
                     [prefix @ .., 0x00, 0xbf] => prefix,
                     all => all,
                 }
             } else {
-                table_bytes.as_slice()
+                table_bytes
             };
             // Odd-length `tbb` tables are zero-padded to maintain 2-byte alignment.
             let active = match unpadded {
-                [prefix @ .., 0] => prefix,
+                [prefix @ .., 0] if inline => prefix,
                 all => all,
             };
             active.iter().map(|&delta| u64::from(delta)).collect()
@@ -341,7 +435,7 @@ fn resolve_table_dispatch_targets(
             };
             // An odd-length `tbh` table before a 4-byte-aligned literal pool may end
             // with a 2-byte zero or Thumb `nop` (`0xbf00`) alignment halfword.
-            let active = if stopped_at_literal_pool {
+            let active = if inline && stopped_at_literal_pool {
                 match entries {
                     [prefix @ .., [0, 0] | [0x00, 0xbf]] => prefix,
                     all => all,
@@ -354,21 +448,7 @@ fn resolve_table_dispatch_targets(
                 .map(|&chunk| u64::from(u16::from_le_bytes(chunk)))
                 .collect()
         }
-    };
-
-    let mut targets = Vec::new();
-    for delta in deltas {
-        let target_addr = table_base + 2 * delta;
-        let target_idx = addr_to_idx.get(&target_addr).copied().ok_or_else(|| {
-            BuildError(format!(
-                "unresolved jump-table target {target_addr:#x} in `{function_name}`"
-            ))
-        })?;
-        if !targets.contains(&target_idx) {
-            targets.push(target_idx);
-        }
-    }
-    Ok(targets)
+    })
 }
 
 fn classify_branch<'a>(

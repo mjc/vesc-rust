@@ -24,6 +24,18 @@ pub(super) struct ParsedBranch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableBase {
+    Pc,
+    Register(u8),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TableDispatch {
+    pub(super) kind: TableDispatchKind,
+    pub(super) base: TableBase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TableDispatchKind {
     Byte,
     Halfword,
@@ -86,7 +98,8 @@ pub(super) struct OpInstruction {
     pub(super) terminates_block: bool,
     pub(super) predicated_terminates: bool,
     pub(super) branch: Option<ParsedBranch>,
-    pub(super) table_dispatch: Option<TableDispatchKind>,
+    pub(super) table_dispatch: Option<TableDispatch>,
+    pub(super) pc_relative: Option<(u8, u64)>,
     pub(super) literal_pool_target: Option<u64>,
 }
 
@@ -490,30 +503,60 @@ fn parse_register_list_sp_effect(
     Ok(())
 }
 
+fn table_register(reg: &str) -> Option<u8> {
+    match reg {
+        "sb" => Some(9),
+        "sl" => Some(10),
+        "fp" => Some(11),
+        "ip" => Some(12),
+        _ => reg.strip_prefix('r')?.parse().ok().filter(|&r| r <= 12),
+    }
+}
+
+// GNU objdump prints Thumb ADR.W as ADDW/SUBW with an aligned PC operand.
+fn pc_relative_address(
+    mnemonic: &str,
+    operands: &[&str],
+    address: Option<u64>,
+) -> Option<(u8, u64)> {
+    let [dst, "pc,", imm, ..] = operands else {
+        return None;
+    };
+    let reg = table_register(dst.strip_suffix(',')?)?;
+    let offset = u64::try_from(parse_stack_immediate(imm).ok()??).ok()?;
+    let pc = address?.checked_add(4)? & !3;
+    let target = match mnemonic {
+        "addw" => pc.checked_add(offset)?,
+        "subw" => pc.checked_sub(offset)?,
+        _ => return None,
+    };
+    Some((reg, target))
+}
+
 fn parse_table_dispatch(
     function_name: &str,
     line: &str,
     base_mnemonic: &str,
-) -> Result<Option<TableDispatchKind>, BuildError> {
-    match base_mnemonic {
-        "tbb" | "tbh" => {
-            if !line.contains("[pc,") {
-                return Err(BuildError(format!(
-                    "unsupported non-PC jump table in {function_name}: `{}`",
-                    line.trim()
-                )));
-            }
-            Ok(Some(if base_mnemonic == "tbb" {
-                TableDispatchKind::Byte
-            } else {
-                TableDispatchKind::Halfword
-            }))
+) -> Result<Option<TableDispatch>, BuildError> {
+    let kind = match base_mnemonic {
+        "tbb" => TableDispatchKind::Byte,
+        "tbh" => TableDispatchKind::Halfword,
+        _ => return Ok(None),
+    };
+    let base = match line.split_once('[').and_then(|(_, s)| s.split_once(',')) {
+        Some(("pc", _)) => TableBase::Pc,
+        Some((reg, _)) if let Some(reg) = table_register(reg) => TableBase::Register(reg),
+        _ => {
+            return Err(BuildError(format!(
+                "unsupported jump table in {function_name}: `{}`",
+                line.trim()
+            )));
         }
-        _ => Ok(None),
-    }
+    };
+    Ok(Some(TableDispatch { kind, base }))
 }
 
-fn parse_literal_pool_target(line: &str, table_dispatch: Option<TableDispatchKind>) -> Option<u64> {
+fn parse_literal_pool_target(line: &str, table_dispatch: Option<TableDispatch>) -> Option<u64> {
     if table_dispatch.is_some() || !line.contains("[pc,") {
         return None;
     }
@@ -631,6 +674,7 @@ pub(super) fn parse_instruction_line(
             predicated_terminates,
             branch,
             table_dispatch,
+            pc_relative: pc_relative_address(mnemonic, operands, address),
             literal_pool_target,
         }),
     }))
