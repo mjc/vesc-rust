@@ -5,7 +5,7 @@ use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert};
 #[cfg(test)]
 use crate::config::FloatOutBoyConfigImage;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig};
-use crate::motor_torque::{MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
+use crate::motor_torque::MotorTorqueConstant;
 #[cfg(test)]
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use crate::protocol::{
@@ -151,40 +151,6 @@ impl LedRuntimeOverrides {
             zeroed {},
             enabled: None,
             headlights_enabled: None,
-        })
-    }
-}
-
-#[cfg(not(test))]
-impl motor_runtime::MotorConfigSnapshot {
-    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(motor_runtime::MotorConfigSnapshot {
-            zeroed {},
-            duty_max_with_margin: vescpkg_rs::DutyCycleLimit::default(),
-            motor_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
-            battery_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
-            mosfet_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
-            motor_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
-            battery_cell_count: None,
-            motor_torque_constant: None,
-        })
-    }
-}
-
-#[cfg(test)]
-impl motor_runtime::MotorConfigSnapshot {
-    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(motor_runtime::MotorConfigSnapshot {
-            zeroed {
-                initialized: vescpkg_rs::pin_init::zeroed(),
-            },
-            duty_max_with_margin: vescpkg_rs::DutyCycleLimit::default(),
-            motor_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
-            battery_current_limits: vescpkg_rs::DirectionalCurrentLimits::default(),
-            mosfet_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
-            motor_temperature_limit_start: vescpkg_rs::TemperatureLimitStart::default(),
-            battery_cell_count: None,
-            motor_torque_constant: None,
         })
     }
 }
@@ -744,7 +710,6 @@ pub struct FloatOutBoyPackageState {
     imu_events: super::imu_callback::MainToImuEventsPayload,
     pub(in crate::package) motor_config: MotorConfigSnapshot,
     remote_control: RemoteControlState,
-    smoothed_motor_erpm: Rpm,
     main_filters_state: MainFiltersState,
     charging_ticks: SystemInstant,
     disengage_ticks: SystemInstant,
@@ -813,7 +778,6 @@ impl FloatOutBoyPackageState {
                         lights_cmd_ack: vescpkg_rs::pin_init::zeroed(),
                         traction_control: vescpkg_rs::pin_init::zeroed(),
                         last_imu_sample_seq: vescpkg_rs::pin_init::zeroed(),
-                        smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed(),
                         charging_ticks: vescpkg_rs::pin_init::zeroed(),
                         disengage_ticks: vescpkg_rs::pin_init::zeroed(),
                         idle_ticks: vescpkg_rs::pin_init::zeroed(),
@@ -839,7 +803,6 @@ impl FloatOutBoyPackageState {
                         bms: bms_runtime::BmsRuntimeState::default_in_place(),
                         flywheel: FloatOutBoyFlywheelRuntime::default_in_place(),
                         led_runtime_overrides: LedRuntimeOverrides::default_in_place(),
-                        motor_config: motor_runtime::MotorConfigSnapshot::default_in_place(),
                         remote_control: RemoteControlState::default_in_place(),
                         ride_modifiers: RideModifierState::default_in_place(),
                         idle_brake: super::motor_control::IdleBrakeState::default_in_place(),
@@ -848,6 +811,7 @@ impl FloatOutBoyPackageState {
                         imu_events: super::imu_callback::MainToImuEventsPayload::default_in_place(),
                         konami: KonamiRuntime::default_in_place(),
                     },
+                    motor_config: MotorConfigSnapshot::default(),
                     haptic_feedback: HapticFeedbackState::new(),
                     startup: StartupConfig::Unloaded,
                     imu_timeout: ImuTimeoutTracker::default(),
@@ -911,7 +875,7 @@ impl FloatOutBoyPackageState {
             electrical_speed: self.all_data_payloads.electrical_speed(),
             motor_current: self.all_data_payloads.motor_current(),
             vehicle_speed: self.all_data_payloads.vehicle_speed().speed(),
-            smoothed_motor_erpm: self.smoothed_motor_erpm,
+            smoothed_motor_erpm: self.motor_kinematics.motion.smoothed_abs_erpm(),
             motor_current_limits: self.motor_config.motor_current_limits,
             motor_torque_constant: self.motor_torque_constant(),
             move_target: self.remote_control.move_target(),
@@ -1036,9 +1000,7 @@ impl FloatOutBoyPackageState {
     }
 
     fn motor_torque_constant(&self) -> MotorTorqueConstant {
-        self.motor_config
-            .motor_torque_constant
-            .unwrap_or(REFLOAT_COMPAT_TORQUE_CONSTANT)
+        self.motor_config.motor_torque_constant
     }
 
     pub(in crate::package) fn refresh_controller_input(
@@ -1311,7 +1273,7 @@ impl FloatOutBoyPackageState {
                 let motor_cfg = self.config.motor_control();
                 let _ = self.idle_brake.apply(
                     motor,
-                    self.smoothed_motor_erpm.abs(),
+                    self.motor_kinematics.motion.smoothed_abs_erpm().abs(),
                     updated_ride_state.run_state(),
                     motor_cfg.parking_brake_mode(),
                     vescpkg_rs::BrakeCurrent::new(motor_cfg.brake_current().current()),

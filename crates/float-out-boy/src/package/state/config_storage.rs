@@ -375,7 +375,12 @@ impl FloatOutBoyPackageState {
             .rpm()
             .abs()
             .as_revolutions_per_minute();
-        let abs_erpm_smooth = self.smoothed_motor_erpm.abs().as_revolutions_per_minute();
+        let abs_erpm_smooth = self
+            .motor_kinematics
+            .motion
+            .smoothed_abs_erpm()
+            .abs()
+            .as_revolutions_per_minute();
         if !(abs_erpm <= PARKED_MAX_ABS_ERPM && abs_erpm_smooth <= PARKED_MAX_ABS_ERPM) {
             return false;
         }

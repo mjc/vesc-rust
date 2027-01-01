@@ -301,6 +301,23 @@ fn auxiliary_tick_refreshes_only_motor_config_after_strict_half_second() {
 }
 
 #[test]
+fn initial_imu_snapshot_uses_legacy_torque_and_tracked_speed() {
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let motion = &mut state.motor_kinematics.motion;
+    motion.configure(Ratio::from_ratio_const(0.5), 1);
+    motion.record(
+        Rpm::from_revolutions_per_minute(-302.0),
+        VescSeconds::from_seconds(0.002),
+    );
+    let fast = state.main_to_imu_fast();
+    assert_eq!(fast.motor_torque_constant, REFLOAT_COMPAT_TORQUE_CONSTANT);
+    assert_eq!(
+        fast.smoothed_motor_erpm,
+        Rpm::from_revolutions_per_minute(151.0)
+    );
+}
+
+#[test]
 fn old_firmware_flux_uses_refloat_compatibility_torque_after_config_refresh() {
     let firmware = FirmwareTest::new();
     firmware.with_effects(|effects| {

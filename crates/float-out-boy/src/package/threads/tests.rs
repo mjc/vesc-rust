@@ -1500,12 +1500,12 @@ fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
     fill_aux_events(&shared);
     let first = crate::package::state::MotorConfigSnapshot {
         battery_cell_count: BatteryCellCount::try_new(12).ok(),
-        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25).unwrap(),
         ..Default::default()
     };
     let latest = crate::package::state::MotorConfigSnapshot {
         battery_cell_count: BatteryCellCount::try_new(18).ok(),
-        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5).unwrap(),
         ..first
     };
     for value in [first, latest] {

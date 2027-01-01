@@ -282,7 +282,7 @@ impl FloatOutBoyPackageState {
         let applied = self.test_imu.motor_control.apply(
             motor,
             run_state,
-            self.smoothed_motor_erpm,
+            self.motor_kinematics.motion.smoothed_abs_erpm(),
             system_time_ticks,
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
