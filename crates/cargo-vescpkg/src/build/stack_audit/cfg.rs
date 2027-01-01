@@ -433,11 +433,11 @@ fn table_deltas(
                     "misaligned `tbh` jump table at {tbb_addr:#x} in `{function_name}`"
                 )));
             };
-            // An odd-length `tbh` table before a 4-byte-aligned literal pool may end
-            // with a 2-byte zero or Thumb `nop` (`0xbf00`) alignment halfword.
+            // Zero would branch into the inline table itself. A Thumb NOP
+            // (0xbf00) is also a valid TBH offset, so resolve it or fail closed.
             let active = if inline && stopped_at_literal_pool {
                 match entries {
-                    [prefix @ .., [0, 0] | [0x00, 0xbf]] => prefix,
+                    [prefix @ .., [0, 0]] => prefix,
                     all => all,
                 }
             } else {

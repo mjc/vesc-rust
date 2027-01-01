@@ -1067,6 +1067,36 @@ fn stack_audit_register_table_uses_aligned_pc_for_data_and_dispatch_pc_for_targe
 }
 
 #[test]
+fn stack_audit_keeps_a_final_tbh_offset_that_looks_like_a_nop() {
+    // The inline table ends at the pool. PC + 2 * 0xbf00 reaches 0x18e10
+    // with 100 more bytes live than the direct branch to the same call.
+    let report = "00001000 <init>:
+    1000: b510 push {r4, lr}
+    1002: f017 8705 beq.w 18e10 <init+0x17e10>
+    1006: b099 sub sp, #100
+    1008: f20f 0104 addw r1, pc, #4
+    100c: e8d1 f010 tbh [r1, r0, lsl #1]
+    1010: bf000004 .word 0xbf000004
+    1014: 007fffff .word 0x007fffff
+    1018: f85f 2008 ldr.w r2, [pc, #-8] @ (1014 <init+0x14>)
+    101c: 4770 bx lr
+   18e10: f000 f8f6 bl 19000 <helper>
+   18e14: 4770 bx lr
+00019000 <helper>:
+   19000: b0fd sub sp, #500
+   19002: b0f0 sub sp, #448
+   19004: 4770 bx lr";
+    let err = validate_loader_init_stack_report(report).expect_err("deep TBH predecessor");
+    assert!(err.to_string().contains("1056 bytes"), "{err}");
+    assert!(
+        validate_loader_init_stack_report(
+            &report.replace("b0f0 sub sp, #448", "b0e4 sub sp, #400")
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn stack_audit_rejects_unproven_register_table_bases() {
     let report = "00001000 <init>:
     1000: bf00 nop
