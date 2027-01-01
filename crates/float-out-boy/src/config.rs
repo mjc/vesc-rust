@@ -1141,13 +1141,16 @@ pub(crate) const fn config_wire_slot(offset: usize) -> ConfigWireSlot {
 }
 
 impl WireField {
-    fn read(self, bytes: &mut impl Iterator<Item = u8>) -> Option<u16> {
-        let first = bytes.next()?;
-        Some(if self.wire_len() == 1 {
-            u16::from(first)
+    fn read(self, bytes: &mut &[u8]) -> Option<u16> {
+        if self.wire_len() == 1 {
+            let (first, rest) = bytes.split_first()?;
+            *bytes = rest;
+            Some(u16::from(*first))
         } else {
-            u16::from_be_bytes([first, bytes.next()?])
-        })
+            let (pair, rest) = bytes.split_first_chunk()?;
+            *bytes = rest;
+            Some(u16::from_be_bytes(*pair))
+        }
     }
 
     const fn wire_len(self) -> usize {
@@ -1376,16 +1379,29 @@ enum ConfigSection {
     Tune,
 }
 
-impl ConfigSection {
-    const fn includes(self, offset: usize) -> bool {
-        match self {
-            Self::Control | Self::Tail => true,
-            Self::Tune => {
-                matches!(offset, 4..=17 | 24..=27 | 87..=94 | 97..=98 | 108..=117 | 119..=134 | 143..=179)
-            }
+// One bit per control field, generated from the tune-reset wire ranges.
+// The normal decoder and reset walk the same schema and consume all fields.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::indexing_slicing,
+        reason = "both indices are checked during constant evaluation against the same schema length"
+    )
+)]
+const TUNE_FIELDS: [u8; HEAD_SCHEMA.len().div_ceil(8)] = {
+    let mut bits = [0; HEAD_SCHEMA.len().div_ceil(8)];
+    let mut offset = HEAD_OFFSET;
+    let mut i = 0;
+    while i < HEAD_SCHEMA.len() {
+        if matches!(offset, 4..=17 | 24..=27 | 87..=94 | 97..=98 | 108..=117 | 119..=134 | 143..=179)
+        {
+            bits[i / 8] |= 1 << (i % 8);
         }
+        offset = offset.wrapping_add(HEAD_SCHEMA[i].wire_len());
+        i = i.wrapping_add(1);
     }
-}
+    bits
+};
 
 fn encode_region(
     schema: &[WireField],
@@ -1546,7 +1562,7 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn decode_region(&mut self, raw: &[u8; FLOAT_OUT_BOY_CONFIG_LEN], section: ConfigSection) {
-        let (schema, mut cursor, bytes) = match section {
+        let (schema, mut cursor, mut bytes) = match section {
             ConfigSection::Control | ConfigSection::Tune => (
                 &HEAD_SCHEMA[..],
                 WireCursor::HEAD,
@@ -1560,17 +1576,20 @@ impl FloatOutBoyConfig {
         };
         // Schema lengths are checked at compile time. Consume every field,
         // including those skipped when restoring only the tune.
-        let mut bytes = bytes.iter().copied();
         let fields = schema
             .iter()
             .map_while(|&field| Some((field, field.read(&mut bytes)?)));
-        for (field, value) in fields {
-            let start = cursor.offset;
+        for (i, (field, value)) in fields.enumerate() {
             let slot = cursor.advance(field);
-            if section.includes(start) {
+            if !matches!(section, ConfigSection::Tune)
+                || TUNE_FIELDS
+                    .get(i / 8)
+                    .is_some_and(|bits| bits & (1 << (i % 8)) != 0)
+            {
                 self.set_slot_raw(slot, value);
             }
         }
+        debug_assert_eq!(bytes, []);
         debug_assert_eq!(
             cursor.offset,
             if matches!(section, ConfigSection::Tail) {
@@ -3405,8 +3424,9 @@ mod native_config_tests {
     fn wire_field_codec_round_trips_all_values_bit_for_bit() {
         let mut cfg = FloatOutBoyConfig::ZEROED;
         let mut encoded = [0_u8; 2];
-        let mut round_trip = |field: WireField, src: &[u8], out: &mut [u8]| {
-            let value = field.read(&mut src.iter().copied()).unwrap();
+        let mut round_trip = |field: WireField, mut src: &[u8], out: &mut [u8]| {
+            let value = field.read(&mut src).unwrap();
+            assert_eq!(src, []);
             cfg.set_slot_raw(ConfigWireSlot { slot: 0, field }, value);
             encode_region(&[field], &mut cfg.floats.iter(), &mut cfg.bytes.iter(), out).unwrap();
             cfg.floats[0]
