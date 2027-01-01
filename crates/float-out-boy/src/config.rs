@@ -445,23 +445,29 @@ pub(crate) fn decode_led_effects_into(bytes: &[u8], out: &mut FloatOutBoyLedsCon
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn decode_led_effects_opt(bytes: &[u8], mut out: Option<&mut FloatOutBoyLedsConfig>) -> bool {
-    let Some((raw, _)) = bytes.split_first_chunk::<LED_EFFECTS_LEN>() else {
+    // The status block follows the six flags and four seven-byte bars.
+    const BARS_END: usize = 6 + 4 * 7;
+    let Some((bars, rest)) = bytes.split_first_chunk::<BARS_END>() else {
         return false;
     };
-    let Some((&[on, hl_on, hl_tr, dir_tr, off, on_fr], rest)) = raw.split_first_chunk::<6>() else {
+    let Some(status) = rest.first_chunk::<{ LED_EFFECTS_LEN - BARS_END }>() else {
         return false;
     };
-    let Some((bars_raw, rest)) = rest.split_first_chunk::<28>() else {
-        return false;
-    };
-    let Some((&[bo0, bo1, bn0, bn1, sens, dt0, dt1, rb0, rb1, it0, it1], idle_rest)) =
-        rest.split_first_chunk::<11>()
-    else {
-        return false;
-    };
-    let Some((idle_bar, _)) = idle_rest.split_first_chunk::<7>() else {
-        return false;
-    };
+    let &[on, hl_on, hl_tr, dir_tr, off, on_fr, ref bars_raw @ ..] = bars;
+    let &[
+        bo0,
+        bo1,
+        bn0,
+        bn1,
+        sens,
+        dt0,
+        dt1,
+        rb0,
+        rb1,
+        it0,
+        it1,
+        ref idle_bar @ ..,
+    ] = status;
     let (bo, bn, dt, rb) = (
         u16::from_be_bytes([bo0, bo1]),
         u16::from_be_bytes([bn0, bn1]),
@@ -535,9 +541,7 @@ fn decode_led_hardware_opt(
     let Some((raw, _)) = bytes.split_first_chunk::<15>() else {
         return false;
     };
-    let Some((&[mode, pin, pin_config], strips_raw)) = raw.split_first_chunk::<3>() else {
-        return false;
-    };
+    let &[mode, pin, pin_config, ref strips_raw @ ..] = raw;
     if mode > 3 || pin > 2 || pin_config > 1 {
         return false;
     }
@@ -996,8 +1000,6 @@ const TAIL_BYTE_COUNT: usize = 8;
 const N_CONFIG_FLOATS: usize = HEAD_FLOAT_COUNT.wrapping_add(TAIL_FLOAT_COUNT);
 const N_CONFIG_BYTES: usize = HEAD_BYTE_COUNT.wrapping_add(TAIL_BYTE_COUNT);
 
-const POW10: [f32; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
-
 // Head region float indices (wire offsets 4..180).
 #[derive(Clone, Copy)]
 struct FloatSlot(usize);
@@ -1227,14 +1229,14 @@ impl WireField {
         matches!(self, Self::RawByte)
     }
 
-    const fn pow10_index(self) -> usize {
+    const fn divisor(self) -> f32 {
         match self {
-            Self::I16Div1 | Self::U16Div1 | Self::U8Float | Self::RawByte => 0,
-            Self::I16Div10 => 1,
-            Self::I16Div100 => 2,
-            Self::I16Div1000 | Self::U16Div1000 => 3,
-            Self::I16Div10000 => 4,
-            Self::I16Div100000 => 5,
+            Self::I16Div1 | Self::U16Div1 | Self::U8Float | Self::RawByte => 1.0,
+            Self::I16Div10 => 10.0,
+            Self::I16Div100 => 100.0,
+            Self::I16Div1000 | Self::U16Div1000 => 1_000.0,
+            Self::I16Div10000 => 10_000.0,
+            Self::I16Div100000 => 100_000.0,
         }
     }
 }
@@ -1447,7 +1449,7 @@ fn decode_region(
                 WireField::U16Div1 | WireField::U16Div1000 => f32::from(u16::from_be_bytes(pair)),
                 _ => f32::from(i16::from_be_bytes(pair)),
             };
-            raw / POW10.get(field.pow10_index())?
+            raw / field.divisor()
         };
     }
     input.next().is_none().then_some(())
@@ -1471,7 +1473,7 @@ fn encode_region(
             *first = vesc_protocol::buffer::saturating_round_f32_to_u8(value);
             continue;
         }
-        let scaled = value * POW10.get(field.pow10_index())?;
+        let scaled = value * field.divisor();
         [*first, *out.next()?] = match field {
             WireField::U16Div1 | WireField::U16Div1000 => {
                 vesc_protocol::buffer::saturating_round_f32_to_u16(scaled).to_be_bytes()
@@ -1524,39 +1526,16 @@ impl FloatOutBoyConfig {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(crate) fn set_slot_raw(&mut self, target: ConfigWireSlot, raw: u16) {
+        let index = usize::from(target.slot);
         match target.field {
-            WireField::RawByte => {
-                if let Some(slot) = self.bytes.get_mut(usize::from(target.slot)) {
-                    *slot = raw.to_le_bytes()[0];
-                }
-            }
-            WireField::U8Float => {
-                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
-                    *slot = f32::from(raw.to_le_bytes()[0]);
-                }
-            }
-            WireField::I16Div1
-            | WireField::I16Div10
-            | WireField::I16Div100
-            | WireField::I16Div1000
-            | WireField::I16Div10000
-            | WireField::I16Div100000 => {
-                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
-                    *slot = f32::from(raw.cast_signed())
-                        / POW10
-                            .get(target.field.pow10_index())
-                            .copied()
-                            .unwrap_or(1.0);
-                }
-            }
-            WireField::U16Div1 | WireField::U16Div1000 => {
-                if let Some(slot) = self.floats.get_mut(usize::from(target.slot)) {
-                    *slot = f32::from(raw)
-                        / POW10
-                            .get(target.field.pow10_index())
-                            .copied()
-                            .unwrap_or(1.0);
-                }
+            WireField::RawByte => self.set_byte(ByteSlot(index), raw.to_le_bytes()[0]),
+            field => {
+                let value = match field {
+                    WireField::U8Float => f32::from(raw.to_le_bytes()[0]),
+                    WireField::U16Div1 | WireField::U16Div1000 => f32::from(raw),
+                    _ => f32::from(raw.cast_signed()),
+                };
+                self.set_float(FloatSlot(index), value / field.divisor());
             }
         }
     }

@@ -44,6 +44,38 @@ fn invalid_led_update_does_not_change_either_output() {
 }
 
 #[test]
+fn led_blocks_require_their_whole_prefix_and_ignore_following_fields() {
+    let wire = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    let (hardware, effects) = FloatOutBoyConfigImage::defaults().led_configs().unwrap();
+    let fx = &wire[super::LED_EFFECTS_WIRE_RANGE.start..];
+    let hw = &wire[super::LED_HARDWARE_WIRE_RANGE.start..];
+    for len in 0..super::LED_EFFECTS_WIRE_RANGE.len() {
+        assert_eq!(super::decode_led_effects(&fx[..len]), None);
+    }
+    for len in 0..super::LED_HARDWARE_WIRE_RANGE.len() {
+        assert_eq!(super::decode_led_hardware(&hw[..len]), None);
+    }
+    assert_eq!(super::decode_led_effects(fx), Some(effects));
+    assert_eq!(super::decode_led_hardware(hw), Some(hardware));
+
+    let mut actual = effects;
+    actual.on = !effects.on;
+    let before = actual;
+    let mut pins = hardware;
+    pins.pin = FloatOutBoyLedPin::C9;
+    let effects_only = &wire[..super::LED_EFFECTS_WIRE_RANGE.end];
+    assert!(!decode_led_update_into(
+        effects_only,
+        &mut actual,
+        Some(&mut pins)
+    ));
+    assert_eq!(actual, before);
+    assert_eq!(pins.pin, FloatOutBoyLedPin::C9);
+    assert!(decode_led_update_into(effects_only, &mut actual, None));
+    assert_eq!(actual, effects);
+}
+
+#[test]
 fn decodes_pinned_refloat_cutoff_default_led_config() {
     let (hardware, leds) = FloatOutBoyConfigImage::defaults()
         .led_configs()
