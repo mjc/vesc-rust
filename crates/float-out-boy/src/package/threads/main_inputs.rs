@@ -45,21 +45,26 @@ fn drain_aux_events_queue(
 }
 
 /// An ordered generation is retired even when Main rejects the ride-time edit.
-struct DueTune<'a> {
-    payload: Option<&'a [u8]>,
+enum DueTune<'a> {
+    Valid(&'a [u8]),
+    Invalid,
 }
 
 impl<'a> DueTune<'a> {
     fn at_order(bytes: &'a [u8], order: u8) -> Option<Self> {
         let (wire, &[len, edits]) = bytes.split_last_chunk::<2>()?;
-        (edits == order).then(|| Self {
-            payload: wire.get(..usize::from(len)),
+        (edits == order).then(|| match wire.get(..usize::from(len)) {
+            Some(payload) => Self::Valid(payload),
+            None => Self::Invalid,
         })
     }
 
     fn consume(self, state: &mut FloatOutBoyPackageState, now: SystemInstant) {
-        if let Some(payload) = self.payload {
-            state.apply_tune_config(TuneCommand::Runtime(payload), now);
+        match self {
+            Self::Valid(payload) => {
+                state.apply_tune_config(TuneCommand::Runtime(payload), now);
+            }
+            Self::Invalid => {}
         }
     }
 }

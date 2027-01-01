@@ -898,10 +898,13 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         captured: SystemInstant,
         encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
     ) -> bool {
-        if RECORD_SIZE < 4 || !self.state.is_recording() || !self.records.sample_due() {
+        let RecordingState::Recording { last_timestamp } = self.state else {
+            return false;
+        };
+        if RECORD_SIZE < 4 || !self.records.sample_due() {
             return false;
         }
-        self.record_due_with(DueSample(captured.as_ticks().to_ne_bytes()), encode)
+        self.record_selected(captured, last_timestamp, encode)
     }
 
     /// Store a sample selected upstream. This preserves the timestamp and
@@ -920,6 +923,15 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         if RECORD_SIZE < 4 {
             return false;
         }
+        self.record_selected(captured, last_timestamp, encode)
+    }
+
+    fn record_selected(
+        &mut self,
+        captured: SystemInstant,
+        last_timestamp: SystemInstant,
+        encode: impl FnOnce(&mut [u8; RECORD_SIZE]),
+    ) -> bool {
         let timestamp = if self.records.is_empty() {
             SystemInstant::from_ticks(captured.as_ticks().max(1))
         } else if captured.is_after(last_timestamp) {
