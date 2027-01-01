@@ -579,7 +579,8 @@ impl FloatOutBoyPackageState {
         }
         if let Some(proof) = lock_proof {
             // A lock writes the just-restored image using the pre-restore parking proof.
-            self.parked_persistence.request_save(&self.config);
+            self.config
+                .encode_into_bytes(&mut self.parked_persistence.save);
             let save = self.parked_persistence.claim_save(proof);
             let stored = save.write(io, true);
             self.finish_parked_config_persistence(stored, now);
