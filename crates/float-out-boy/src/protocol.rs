@@ -51,9 +51,9 @@ pub use self::realtime::{
     realtime_value, write_counted_item_ids,
 };
 pub use self::realtime_encoder::encode_float_out_boy_get_realtime_data_response_into;
-#[cfg(test)]
-pub use self::realtime_encoder::encode_float_out_boy_realtime_data_response_into;
-pub(crate) use self::realtime_encoder::encode_float_out_boy_realtime_data_response_ref_into;
+pub(crate) use self::realtime_encoder::{
+    encode_float_out_boy_realtime_data_response_into, wire_float16,
+};
 pub use self::ride_state::FloatOutBoyRideState;
 pub(crate) use self::selected_realtime::encode_float_out_boy_realtime_selected_response_ref_into;
 #[cfg(test)]

@@ -150,6 +150,13 @@ macro_rules! realtime_data_items {
         pub const FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS: [FloatOutBoyRealtimeDataItem; 11] =
             [$(FloatOutBoyRealtimeDataItem::$runtime,)+];
 
+        // Command 31 sends a prefix of this list, ending before the runtime
+        // fields when idle. The item IDs and values share one declaration.
+        pub(super) const INTERNAL_ITEMS: &[FloatOutBoyRealtimeDataItem] = &[
+            $(FloatOutBoyRealtimeDataItem::$always,)+
+            $(FloatOutBoyRealtimeDataItem::$runtime,)+
+        ];
+
         /// Realtime-data items captured by the data recorder, in source order.
         pub const FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS: [FloatOutBoyRealtimeDataItem; 14] =
             [$(FloatOutBoyRealtimeDataItem::$recorded,)+];
@@ -404,13 +411,15 @@ impl FloatOutBoyRealtimeDataHeader {
     /// Return the Float Out Boy `v1.2.1` realtime data mask byte.
     #[must_use]
     pub const fn data_mask_compat(self) -> u8 {
-        flag_if(
-            matches!(self.ride_state.run_state(), RunState::Running),
-            0x1,
-        ) | flag_if(
-            matches!(self.ride_state.charging(), ChargingState::Charging),
-            0x2,
-        ) | 0x4
+        flag_if(self.running(), 0x1) | flag_if(self.charging(), 0x2) | 0x4
+    }
+
+    pub(super) const fn running(self) -> bool {
+        matches!(self.ride_state.run_state(), RunState::Running)
+    }
+
+    pub(super) const fn charging(self) -> bool {
+        matches!(self.ride_state.charging(), ChargingState::Charging)
     }
 
     /// Return the cutoff internal-realtime extra-flags byte.

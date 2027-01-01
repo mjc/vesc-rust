@@ -9,7 +9,7 @@ use crate::protocol::{
     FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, InfoRequest,
     encode_float_out_boy_all_data_fault_response,
     encode_float_out_boy_get_realtime_data_response_into,
-    encode_float_out_boy_realtime_data_response_ref_into,
+    encode_float_out_boy_realtime_data_response_into,
     encode_float_out_boy_realtime_selected_response_ref_into, encode_info_response,
     write_float_out_boy_realtime_data_ids_response,
 };
@@ -256,7 +256,7 @@ pub(in crate::package) fn realtime_data(
     let live = realtime_live_values(details, imu, temperatures);
     reply
         .write_with_scratch(|buf| {
-            encode_float_out_boy_realtime_data_response_ref_into(data, header, tail, &live, buf)
+            encode_float_out_boy_realtime_data_response_into(data, header, tail, &live, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .ok()

@@ -2,7 +2,7 @@ use super::super::FloatOutBoyShared;
 use crate::protocol::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,
     FloatOutBoyAppDataCommand, FloatOutBoyDataRecorderFlags, FloatOutBoyRunState,
-    FloatOutBoyWheelSlipState, counted_item_ids_len, write_counted_item_ids,
+    FloatOutBoyWheelSlipState, counted_item_ids_len, wire_float16, write_counted_item_ids,
 };
 use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -14,12 +14,6 @@ pub(in crate::package) struct RecorderProdTag;
 
 /// Zero-sized capability tag for the IMU -> Recorder SPSC consumer.
 pub(in crate::package) struct RecorderConsTag;
-
-// Keep both producers in wire order so all eight Main values are converted
-// once per batch, even when the queue contains multiple IMU frames.
-fn wire_float16(value: f32) -> [u8; 2] {
-    vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes()
-}
 
 /// One compact IMU sample frame queued lock-free for the data recorder consumer.
 ///

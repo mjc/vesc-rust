@@ -1,12 +1,13 @@
 use super::all_data::compat_state_and_switch_bytes;
+use super::realtime::INTERNAL_ITEMS;
 use super::{
     FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FLOAT_OUT_BOY_REALTIME_DATA_ITEMS,
     FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS, FloatOutBoyAppDataCommand, FloatOutBoyChargingState,
     FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeTail,
-    FloatOutBoyRunState, realtime_value,
+    realtime_value,
 };
 use crate::package::RideData;
-use vesc_protocol::buffer::{BeWriter, CursorError};
+use vesc_protocol::buffer::CursorError;
 use vescpkg_rs::SignedRatio;
 
 /// Encode FOB's legacy 72-byte realtime response directly into `out`.
@@ -82,59 +83,55 @@ fn write_float32s(out: &mut [u8], values: &[f32]) {
 /// # Errors
 ///
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
-#[cfg(test)]
-#[inline]
-pub fn encode_float_out_boy_realtime_data_response_into(
-    payloads: &RideData,
-    header: FloatOutBoyRealtimeDataHeader,
-    tail: FloatOutBoyRealtimeTail,
-    live: FloatOutBoyRealtimeLiveValues,
-    out: &mut [u8],
-) -> Result<usize, CursorError> {
-    encode_float_out_boy_realtime_data_response_ref_into(payloads, header, tail, &live, out)
-}
-
-pub(crate) fn encode_float_out_boy_realtime_data_response_ref_into(
+pub(crate) fn encode_float_out_boy_realtime_data_response_into(
     payloads: &RideData,
     header: FloatOutBoyRealtimeDataHeader,
     tail: FloatOutBoyRealtimeTail,
     live: &FloatOutBoyRealtimeLiveValues,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
-    let mut writer = BeWriter::new(out);
-    let ride_state = payloads.ride_state();
-    let running = ride_state.run_state() == FloatOutBoyRunState::Running;
-    let charging = ride_state.charging() == FloatOutBoyChargingState::Charging;
+    const PREFIX: usize = 12;
+    const TAIL: usize = 9;
+    const CHARGE: usize = 4;
+    const ALWAYS: usize = FLOAT_OUT_BOY_REALTIME_DATA_ITEMS.len() * 2;
+    const RUNNING: usize = ALWAYS + FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS.len() * 2;
+    let charging = header.charging();
+    let field_bytes = if header.running() { RUNNING } else { ALWAYS };
+    let len = field_bytes.wrapping_add(if charging {
+        PREFIX + CHARGE + TAIL
+    } else {
+        PREFIX + TAIL
+    });
+    let error = CursorError::new(out.len(), len);
+    let frame = out.get_mut(..len).ok_or(error)?;
+    let (prefix, body) = frame.split_first_chunk_mut::<PREFIX>().ok_or(error)?;
+    let (fields, rest) = body.split_at_mut_checked(field_bytes).ok_or(error)?;
 
-    // Upstream `cmd_realtime_data` writes the realtime packet in
-    // `third_party/float-out-boy/src/main.c:1904-1960`; QML consumes it at `ui.qml.in:853-925`.
-    // Upstream writes `d->time.now` at `third_party/float-out-boy/src/main.c:1931`; VESC timestamps are
-    // represented as 100 us system ticks.
-    writer.write_bytes(&[
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::RealtimeDataInternal.id(),
-        header.data_mask_compat(),
-        header.extra_flags_compat(),
-    ])?;
-    writer.write_u32(header.timestamp().as_ticks())?;
-    writer.write_u32(header.state_flags_compat())?;
-
-    for &item in &FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
-        writer.write_float16_auto(realtime_value(payloads, item, live))?;
+    // Command 31 emits the 100 us timestamp followed by the packed ride state.
+    prefix[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
+    prefix[1] = FloatOutBoyAppDataCommand::RealtimeDataInternal.id();
+    prefix[2] = header.data_mask_compat();
+    prefix[3] = header.extra_flags_compat();
+    prefix[4..8].copy_from_slice(&header.timestamp().as_ticks().to_be_bytes());
+    prefix[8..].copy_from_slice(&header.state_flags_compat().to_be_bytes());
+    let rest = if charging {
+        let (charge, rest) = rest.split_first_chunk_mut::<CHARGE>().ok_or(error)?;
+        [charge[0], charge[1]] = wire_float16(payloads.charging_current().current().as_amps());
+        [charge[2], charge[3]] = wire_float16(payloads.charging_voltage().voltage().as_volts());
+        rest
+    } else {
+        rest
+    };
+    let suffix = rest.first_chunk_mut::<TAIL>().ok_or(error)?;
+    for (dst, &item) in fields.as_chunks_mut::<2>().0.iter_mut().zip(INTERNAL_ITEMS) {
+        *dst = wire_float16(realtime_value(payloads, item, live));
     }
-    if running {
-        for &item in &FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
-            writer.write_float16_auto(realtime_value(payloads, item, live))?;
-        }
-    }
-    if charging {
-        writer.write_float16_auto(payloads.charging_current().current().as_amps())?;
-        writer.write_float16_auto(payloads.charging_voltage().voltage().as_volts())?;
-    }
+    suffix[..4].copy_from_slice(&tail.active_alert_mask().to_be_bytes());
+    suffix[4..8].fill(0);
+    suffix[8] = tail.firmware_fault_code().wire_code();
+    Ok(len)
+}
 
-    writer.write_u32(tail.active_alert_mask())?;
-    writer.write_u32(0)?;
-    writer.write_u8(tail.firmware_fault_code().wire_code())?;
-
-    Ok(writer.written())
+pub(crate) fn wire_float16(value: f32) -> [u8; 2] {
+    vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes()
 }

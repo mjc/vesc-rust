@@ -60,7 +60,7 @@ fn encode_realtime_data_with_runtime(
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; REALTIME_DATA_CAPACITY];
     let len =
-        encode_float_out_boy_realtime_data_response_into(payloads, header, tail, live, &mut buf)
+        encode_float_out_boy_realtime_data_response_into(payloads, header, tail, &live, &mut buf)
             .expect("realtime data fits");
     buf[..len].to_vec()
 }
@@ -167,6 +167,71 @@ fn booster_telemetry_reports_newton_meters_separately_from_motor_current() {
     );
     let legacy = encode_float_out_boy_get_realtime_data_response(&payloads);
     assert_f32_be(&legacy, 60, 4.0);
+}
+
+#[test]
+fn internal_realtime_reserves_each_packet_before_writing() {
+    use crate::protocol::{
+        FloatOutBoyChargingState::{Charging, NotCharging},
+        FloatOutBoyRunState::{Running, Startup},
+    };
+    let live = selected_live_values();
+    let tail = FloatOutBoyRealtimeTail::new(0x1234_5678, FirmwareFaultWireCode::from_wire_code(3));
+    for (run, charge, mask, len) in [
+        (Startup, NotCharging, 4, 59),
+        (Running, NotCharging, 5, 81),
+        (Startup, Charging, 6, 63),
+        (Running, Charging, 7, 85),
+    ] {
+        let ride = sample_all_data_payloads();
+        let state = ride.ride_state().with_run_state(run).with_charging(charge);
+        let ride = ride.with_ride_state(state);
+        let header = selected_header(&ride);
+        let mut buf = [0xaa; REALTIME_DATA_CAPACITY];
+        for capacity in 0..len {
+            let result = encode_float_out_boy_realtime_data_response_into(
+                &ride,
+                header,
+                tail,
+                &live,
+                &mut buf[..capacity],
+            );
+            assert_eq!(result, Err(vesc_protocol::CursorError::new(capacity, len)));
+            assert_eq!(buf, [0xaa; REALTIME_DATA_CAPACITY]);
+        }
+        assert_eq!(
+            encode_float_out_boy_realtime_data_response_into(
+                &ride,
+                header,
+                tail,
+                &live,
+                &mut buf[..len]
+            ),
+            Ok(len)
+        );
+        assert_eq!(buf[2], mask);
+        let mut values = Vec::new();
+        for item in super::FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
+            values.push(realtime_value(&ride, item, &live));
+        }
+        if run == Running {
+            for item in super::FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
+                values.push(realtime_value(&ride, item, &live));
+            }
+        }
+        if charge == Charging {
+            values.push(ride.charging_current().current().as_amps());
+            values.push(ride.charging_voltage().voltage().as_volts());
+        }
+        let expected: Vec<_> = values
+            .into_iter()
+            .flat_map(|value| vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes())
+            .collect();
+        assert_eq!(&buf[12..len - 9], expected);
+
+        assert_eq!(&buf[len - 9..len], &[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 3]);
+        assert!(buf[len..].iter().all(|&byte| byte == 0xaa));
+    }
 }
 
 #[test]
@@ -1131,7 +1196,7 @@ mod proptests {
                 &payloads,
                 header,
                 tail,
-                live_values,
+                &live_values,
                 &mut response_buf,
             )
             .expect("command-31 realtime fits");
