@@ -17,10 +17,11 @@ pub(in crate::package) struct RecorderConsTag;
 /// One compact IMU sample frame queued lock-free for the data recorder consumer.
 ///
 /// Stores the timestamp and six IMU-produced wire float16 values
-/// (16 bytes/frame -> 256 bytes for 16 slots).
+/// and the recording session (18 bytes/frame -> 288 bytes for 16 slots).
 #[derive(Debug, PartialEq)]
 pub(in crate::package) struct RecorderSampleFrame {
     due: DueSample,
+    session: u16,
     pub(in crate::package) imu_values: [u16; 6],
 }
 
@@ -34,14 +35,20 @@ impl RecorderSampleFrame {
             SampleDecimator::default()
                 .select(NonZeroU8::MIN, now)
                 .unwrap(),
+            1,
             imu,
         )
     }
 
     #[inline]
-    fn from_imu(due: DueSample, imu: &super::super::imu_callback::ImuToMainTelemetry) -> Self {
+    fn from_imu(
+        due: DueSample,
+        session: u16,
+        imu: &super::super::imu_callback::ImuToMainTelemetry,
+    ) -> Self {
         Self {
             due,
+            session,
             imu_values: [
                 imu.imu_elapsed.as_seconds() * 1000.0,
                 imu.imu_frequency.as_hertz(),
@@ -55,7 +62,7 @@ impl RecorderSampleFrame {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<RecorderSampleFrame>() == 16);
+const _: () = assert!(core::mem::size_of::<RecorderSampleFrame>() == 18);
 
 pub(super) const RECORDED_VALUE_COUNT: usize = FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS.len();
 const _: () = assert!(RECORDED_VALUE_COUNT == 14);
@@ -171,7 +178,7 @@ impl RecorderSampler {
             if let Some(due) = self.phase.select(every, imu.last_sample_ticks) {
                 let _ = shared
                     .recorder_queue
-                    .push_with(tx, || RecorderSampleFrame::from_imu(due, imu));
+                    .push_with(tx, || RecorderSampleFrame::from_imu(due, session, imu));
             }
         }
     }
@@ -290,8 +297,13 @@ impl FloatOutBoyShared {
     ) {
         if !self.recorder_queue.is_empty() {
             let batch = RecorderBatch::new(ride_data, atr_transition_boost);
+            let session = domain
+                .recorder
+                .sampling_schedule()
+                .map(|(session, _)| session);
             let frames = (0..self.recorder_queue.capacity())
-                .map_while(|_| self.recorder_queue.pop(&mut domain.rx));
+                .map_while(|_| self.recorder_queue.pop(&mut domain.rx))
+                .filter(|frame| Some(frame.session) == session);
             for frame in frames {
                 let _ = domain.recorder.record_due_with(frame.due, |sample| {
                     batch.encode(frame.imu_values, sample);

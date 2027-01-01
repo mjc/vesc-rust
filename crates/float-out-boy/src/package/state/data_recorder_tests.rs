@@ -157,7 +157,7 @@ fn compact_recorder_frame_preserves_sample_wire_encoding() {
             ..Default::default()
         },
     );
-    assert_eq!(core::mem::size_of::<RecorderSampleFrame>(), 16);
+    assert_eq!(core::mem::size_of::<RecorderSampleFrame>(), 18);
 
     let mut actual = [0; SAMPLE_SIZE];
     RecorderBatch::new(&ride, atr_transition_boost).encode(frame.imu_values, &mut actual);
@@ -896,4 +896,48 @@ fn full_queue_drops_the_due_frame_without_shifting_capture_cadence() {
     assert_eq!(shared.recorder_queue.len(), 1);
     let last = reply(&shared, Command::DataRecord, &[2, 2, 0, 0, 0, 16]);
     assert_eq!(&last[6..10], &36_u32.to_be_bytes());
+}
+
+#[test]
+fn audit_restart_imu() {
+    use crate::package::imu_callback::FloatOutBoyImuRead;
+    use crate::package::test_support::stationary_imu_sample;
+    use vescpkg_rs::{Angle, ImuReadHandler};
+    let firmware = FirmwareTest::new();
+    firmware.set_imu_ready(true);
+    let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let (shared, perms) = FloatOutBoyShared::from_state_with_imu_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(perms);
+    let mut tick = |n| {
+        firmware.set_clock_ticks(n);
+        imu.read(
+            &shared,
+            stationary_imu_sample(Angle::ZERO),
+            firmware.firmware(),
+            &mut NoSlowIo::new_for_test(),
+        );
+    };
+    let send = |p: &[u8]| {
+        request_with_firmware(&firmware, &shared, Command::DataRecord, p)
+            .1
+            .unwrap()
+    };
+    send(&[1, 2, 1]);
+    send(&[1, 4, 1]);
+    send(&[1, 1, 1]);
+    let mut lock = NoSlowIo::new_for_test();
+    shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut lock));
+    tick(10);
+    assert_eq!(shared.recorder_queue.len(), 1);
+    shared.trigger_data_recorder(super::DataRecorderTrigger::Start, &mut lock);
+    tick(20);
+    shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut lock));
+    let data = send(&[2, 2, 0, 0, 0, 0]);
+    let stamps: Vec<_> = data[6..]
+        .as_chunks::<33>()
+        .0
+        .iter()
+        .map(|r| u32::from_be_bytes(r[..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(stamps, vec![20]);
 }
