@@ -641,7 +641,14 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
 
     // Keep the retry loop shared, but let each caller discard the version or
     // the contention distinction without returning a nested Result on the stack.
-    #[cfg_attr(target_arch = "arm", inline(always))]
+    #[cfg_attr(
+        target_arch = "arm",
+        allow(
+            clippy::inline_always,
+            reason = "inlining the result adapter removes a 52-byte out-of-line IMU snapshot wrapper on Cortex-M4"
+        ),
+        inline(always)
+    )]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub(super) fn read_snapshot<'a>(
         &self,
