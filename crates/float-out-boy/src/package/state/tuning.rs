@@ -29,9 +29,28 @@ struct ScaledSpec {
     kind: ScaleKind,
 }
 
+// Each table is consumed in wire order. Its width must match the parsed
+// block at the call site, and every source byte must exist in that block.
+struct ScaledTable<const WIDTH: usize>(&'static [ScaledSpec]);
+
+impl<const WIDTH: usize> ScaledTable<WIDTH> {
+    const fn new(specs: &'static [ScaledSpec]) -> Self {
+        assert!(WIDTH <= 32); // Source bit offsets fit in a byte.
+        let mut remaining = specs;
+        let mut previous = 0;
+        while let [spec, rest @ ..] = remaining {
+            let index = spec.bit / 8;
+            assert!(index >= previous && index < WIDTH.to_le_bytes()[0]);
+            previous = index;
+            remaining = rest;
+        }
+        Self(specs)
+    }
+}
+
 macro_rules! scaled_specs {
-    ($($kind:ident($field:expr, $idx:expr, $shift:expr, $mask:expr, $scale:expr, $offset:expr)),* $(,)?) => {
-        [$(ScaledSpec {
+    ($($kind:ident($field:expr, $idx:expr, $shift:expr, $mask:expr, $scale:expr, $offset:expr)),* $(,)?) => {{
+        const SPECS: &[ScaledSpec] = &[$(ScaledSpec {
             slot: {
                 let slot = config_wire_slot($field);
                 assert!(!slot.is_byte_wide());
@@ -49,8 +68,9 @@ macro_rules! scaled_specs {
             },
             add: $offset,
             kind: ScaleKind::$kind,
-        }),*]
-    };
+        }),*];
+        ScaledTable::new(SPECS)
+    }};
 }
 
 macro_rules! full_res_rules {
@@ -65,36 +85,52 @@ impl FloatOutBoyConfig {
         self.set_slot_raw(target, raw.cast_unsigned());
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "Inlining the width check removes two ARM thunks and saves 16 bytes"
+    )]
+    #[inline(always)]
+    fn apply_scaled<const WIDTH: usize>(
+        &mut self,
+        payload: &[u8; WIDTH],
+        table: &ScaledTable<WIDTH>,
+    ) {
+        self.apply_in_wire_order(payload, table.0);
+    }
+
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn apply_scaled(&mut self, payload: &[u8], specs: &[ScaledSpec]) {
-        for &spec in specs {
-            let Some(&byte) = payload.get(usize::from(spec.bit / 8)) else {
-                continue;
-            };
-            let value = (byte >> (spec.bit % 8)) & spec.mask;
-            let add = match spec.kind {
-                ScaleKind::Set => spec.add,
-                ScaleKind::NzOffset => {
-                    if value == 0 {
-                        0
-                    } else {
+    fn apply_in_wire_order(&mut self, payload: &[u8], mut specs: &[ScaledSpec]) {
+        for (index, &byte) in payload.iter().enumerate() {
+            while let [spec, rest @ ..] = specs
+                && usize::from(spec.bit / 8) == index
+            {
+                specs = rest;
+                let value = (byte >> (spec.bit % 8)) & spec.mask;
+                let add = match spec.kind {
+                    ScaleKind::Set => spec.add,
+                    ScaleKind::NzOffset => {
+                        if value == 0 {
+                            0
+                        } else {
+                            spec.add
+                        }
+                    }
+                    ScaleKind::SkipZero => {
+                        if value == 0 {
+                            continue;
+                        }
                         spec.add
                     }
-                }
-                ScaleKind::SkipZero => {
-                    if value == 0 {
-                        continue;
-                    }
-                    spec.add
-                }
-            };
-            self.set_scaled(
-                spec.slot,
-                value,
-                i16::from(spec.scale_tens).saturating_mul(10),
-                add,
-            );
+                };
+                self.set_scaled(
+                    spec.slot,
+                    value,
+                    i16::from(spec.scale_tens).saturating_mul(10),
+                    add,
+                );
+            }
         }
+        debug_assert!(specs.is_empty());
     }
 
     fn set_booster(&mut self, angles: u8, current: u8, brake: bool) {
@@ -110,7 +146,7 @@ impl FloatOutBoyConfig {
     }
 }
 
-const PRIMARY_RUNTIME_SPECS: [ScaledSpec; 15] = scaled_specs![
+const PRIMARY_RUNTIME_SPECS: ScaledTable<12> = scaled_specs![
     // mode(field, idx, shift, mask, scale, offset)
     Set(4, 0, 0, 0x0f, 10, 150),
     Set(6, 0, 4, 0x0f, 10, 0),
@@ -129,10 +165,10 @@ const PRIMARY_RUNTIME_SPECS: [ScaledSpec; 15] = scaled_specs![
     Set(178, 10, 4, 0x0f, 1_000, 0),
 ];
 
-const ATR_FILTER_LIMIT_SPECS: [ScaledSpec; 2] =
+const ATR_FILTER_LIMIT_SPECS: ScaledTable<12> =
     scaled_specs![Set(24, 7, 4, 0x03, 100, 300), Set(26, 7, 6, 0x03, 100, 200),];
 
-const TORQUE_RUNTIME_SPECS: [ScaledSpec; 7] = scaled_specs![
+const TORQUE_RUNTIME_SPECS: ScaledTable<4> = scaled_specs![
     Set(160, 0, 0, 0x0f, 50, 0),
     Set(162, 0, 4, 0x0f, 50, 0),
     Set(139, 1, 0, 0x0f, 30, 0),
@@ -142,21 +178,21 @@ const TORQUE_RUNTIME_SPECS: [ScaledSpec; 7] = scaled_specs![
     Set(36, 3, 4, 0x0f, 100, 300),
 ];
 
-const BRAKE_RUNTIME_SPECS: [ScaledSpec; 2] =
+const BRAKE_RUNTIME_SPECS: ScaledTable<1> =
     scaled_specs![Set(14, 0, 0, 0x0f, 10, 10), Set(16, 0, 4, 0x0f, 10, 0),];
 
-const EXTENDED_RUNTIME_SPECS: [ScaledSpec; 2] = scaled_specs![
+const EXTENDED_RUNTIME_SPECS: ScaledTable<2> = scaled_specs![
     SkipZero(12, 0, 0, 0x0f, 1_000, 10_000),
     SkipZero(147, 0, 4, 0x0f, 100, 0),
 ];
 
-const ATR_SPEED_OVERRIDE_SPECS: [ScaledSpec; 2] =
+const ATR_SPEED_OVERRIDE_SPECS: ScaledTable<2> =
     scaled_specs![Set(24, 1, 0, 0x0f, 200, 0), Set(26, 1, 4, 0x0f, 200, 0),];
 
-const TILT_SPECS: [ScaledSpec; 3] = scaled_specs![
+const TILT_SPECS: ScaledTable<5> = scaled_specs![
+    SkipZero(84, 1, 0, 0xff, 10, 0),
     Set(64, 3, 0, 0xff, 10, 0),
     Set(66, 4, 0, 0xff, 10, 0),
-    SkipZero(84, 1, 0, 0xff, 10, 0),
 ];
 
 const OTHER_FLAG_FIELDS: [(ConfigWireSlot, u8); 7] = [
@@ -169,18 +205,18 @@ const OTHER_FLAG_FIELDS: [(ConfigWireSlot, u8); 7] = [
     (wire_slot!(116), 0x80),
 ];
 
-const OTHER_SPECS: [ScaledSpec; 4] = scaled_specs![
+const OTHER_SPECS: ScaledTable<12> = scaled_specs![
     Set(112, 1, 0, 0xff, 100, 0),
     Set(108, 2, 0, 0xff, 10, 0),
     Set(110, 3, 0, 0xff, 100, 0),
     Set(119, 4, 0, 0xff, 50, 0),
 ];
 
-const OTHER_TILTBACK_SPECS: [ScaledSpec; 4] = scaled_specs![
+const OTHER_TILTBACK_SPECS: ScaledTable<12> = scaled_specs![
+    SkipZero(97, 7, 0, 0xff, 10, 0),
     Set(89, 8, 0, 0xff, 100, 0),
     Set(91, 9, 0, 0xff, 10, 0),
     Set(95, 11, 0, 0xff, 100, 0),
-    SkipZero(97, 7, 0, 0xff, 10, 0),
 ];
 
 const SMOOTHING_FIELDS: [ConfigWireSlot; 7] = [
