@@ -15,13 +15,19 @@ pub(in crate::package) struct RecorderProdTag;
 /// Zero-sized capability tag for the IMU -> Recorder SPSC consumer.
 pub(in crate::package) struct RecorderConsTag;
 
+// Keep both producers in wire order so all eight Main values are converted
+// once per batch, even when the queue contains multiple IMU frames.
+fn wire_float16(value: f32) -> [u8; 2] {
+    vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes()
+}
+
 /// One compact IMU sample frame queued lock-free for the data recorder consumer.
 ///
 /// Stores the timestamp and six IMU-produced wire float16 values.
 #[derive(Debug, PartialEq)]
 pub(in crate::package) struct RecorderSampleFrame {
     due: DueSample,
-    pub(in crate::package) imu_values: [u16; 6],
+    pub(in crate::package) imu_values: [[u8; 2]; 6],
 }
 
 impl RecorderSampleFrame {
@@ -50,7 +56,7 @@ impl RecorderSampleFrame {
                 imu.balance_pitch.as_degrees(),
                 imu.balance_current.current().as_amps(),
             ]
-            .map(vesc_protocol::buffer::float16_auto_bits),
+            .map(wire_float16),
         }
     }
 }
@@ -224,7 +230,7 @@ impl super::FloatOutBoyPackageState {
 /// Main's contribution is identical for every frame drained together.
 pub(super) struct RecorderBatch {
     flags: u8,
-    values: [u16; 8],
+    values: [[u8; 2]; 8],
 }
 
 impl RecorderBatch {
@@ -246,21 +252,19 @@ impl RecorderBatch {
                 setpoints.torque_tilt().as_degrees(),
                 atr_transition_boost,
             ]
-            .map(vesc_protocol::buffer::float16_auto_bits),
+            .map(wire_float16),
         }
     }
 
-    pub(super) fn encode(&self, imu_values: [u16; 6], sample: &mut [u8; SAMPLE_SIZE]) {
+    pub(super) fn encode(&self, imu_values: [[u8; 2]; 6], sample: &mut [u8; SAMPLE_SIZE]) {
         let [dt, hz, latency, pitch, balance, amps] = imu_values;
         let [erpm, current, duty, voltage, board, atr, tilt, boost] = self.values;
-        let fields: [u16; RECORDED_VALUE_COUNT] = [
+        let fields: [[u8; 2]; RECORDED_VALUE_COUNT] = [
             dt, hz, latency, erpm, current, duty, voltage, pitch, balance, board, atr, tilt, amps,
             boost,
         ];
         sample[4] = self.flags;
-        for (target, value) in sample[5..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
-            *target = value.to_be_bytes();
-        }
+        sample[5..].copy_from_slice(fields.as_flattened());
     }
 }
 
