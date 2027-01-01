@@ -30,6 +30,12 @@ const FLOAT_OUT_BOY_BUILD_NUMBER: u8 = 0;
 const FLOAT_OUT_BOY_GIT_HASH: u32 =
     u32::from_be_bytes(*include_bytes!(concat!(env!("OUT_DIR"), "/revision.bin")));
 
+/// Whether the request selects the known version-2 or fallback metadata reply.
+/// Version 1 is the only request that uses the legacy five-byte response.
+pub(crate) const fn info_request_uses_v2_response(request_payload: &[u8]) -> bool {
+    !matches!(request_payload, [] | [1, ..])
+}
+
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
     let mut bytes = [0; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
     bytes[0] = FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID;
@@ -64,11 +70,10 @@ pub fn encode_float_out_boy_info_response_into(
     gnss_capable: bool,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
-    let version = request_payload.first().copied().unwrap_or(1);
     let hardware_led_mode =
         FloatOutBoyLedMode::try_from(hardware_led_mode).unwrap_or(FloatOutBoyLedMode::Off);
     let mut writer = BeWriter::new(out);
-    if version == 1 {
+    if !info_request_uses_v2_response(request_payload) {
         let legacy_led_type = if hardware_led_mode.id() & 0x2 == 0 {
             hardware_led_mode.id()
         } else {

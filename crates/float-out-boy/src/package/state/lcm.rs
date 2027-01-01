@@ -162,16 +162,16 @@ impl LcmState {
             self.lights_off_when_lifted = sync
                 .external_leds_enabled
                 .then_some(sync.lights_off_when_lifted);
+            if self.lights_off_when_lifted.is_some() {
+                self.brightness = [
+                    sync.riding_brightness,
+                    sync.idle_brightness,
+                    sync.status_brightness,
+                ]
+                .map(|value| value.min(100));
+            }
         }
         let lights_off_when_lifted = self.lights_off_when_lifted?;
-        if sync.pending {
-            self.brightness = [
-                sync.riding_brightness,
-                sync.idle_brightness,
-                sync.status_brightness,
-            ]
-            .map(|value| value.min(100));
-        }
         Some(EnabledLcm {
             state: self,
             lights_off_when_lifted,
@@ -238,6 +238,7 @@ impl EnabledLcm<'_> {
                 telemetry.input_voltage().voltage().as_volts() * 10.0,
             ),
         };
+        let header = header.with_brightness(self.state.brightness);
         let relay = self.state.payload.as_slice();
         let header_len = LcmPollTelemetry::WITH_BRIGHTNESS_LEN;
         let total_len = header_len.saturating_add(relay.len());
@@ -249,25 +250,7 @@ impl EnabledLcm<'_> {
                 let (dst_header, dst_relay) = dst
                     .split_at_mut_checked(header_len)
                     .ok_or(vescpkg_rs::AppDataReplyError::SliceOutOfBounds)?;
-                let [erpm_hi, erpm_lo] = header.erpm.to_be_bytes();
-                let [amps_hi, amps_lo] = header.input_amps.to_be_bytes();
-                let [volts_hi, volts_lo] = header.decivolts.to_be_bytes();
-                dst_header.copy_from_slice(&[
-                    LCM_POLL_APP_HEADER[0],
-                    LCM_POLL_APP_HEADER[1],
-                    header.flags,
-                    header.fault,
-                    header.level,
-                    erpm_hi,
-                    erpm_lo,
-                    amps_hi,
-                    amps_lo,
-                    volts_hi,
-                    volts_lo,
-                    self.state.brightness[0],
-                    self.state.brightness[1],
-                    self.state.brightness[2],
-                ]);
+                dst_header.copy_from_slice(&header);
                 let _ = copy_prefix(dst_relay, relay);
                 Ok(total_len)
             })

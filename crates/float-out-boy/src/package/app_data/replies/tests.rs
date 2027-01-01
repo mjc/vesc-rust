@@ -202,20 +202,21 @@ fn fixed_realtime_telemetry_refreshes_voltage_and_both_temperatures() {
 }
 
 #[test]
-fn selected_snapshot_reads_live_state_only_for_selected_live_fields() {
+fn selected_live_values_are_prepared_without_request_masks() {
     let frequency_hz = vescpkg_rs::SampleRate::from_hertz(832.0);
     let input = SignedRatio::from_ratio_const(0.75);
-    let selected = |mask| selected_live_values(mask, frequency_hz, input);
+    let selected = || selected_live_values(frequency_hz, input);
     assert_eq!(
-        selected(RtMask1::empty()),
+        selected(),
         FloatOutBoyRealtimeLiveValues::default()
+            .with_control_frequency(frequency_hz)
+            .with_remote_input(input)
     );
-    let remote = selected(RtMask1::REMOTE_INPUT);
+    let remote = selected();
     assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
-    assert_f32_eq!(remote.control_frequency().as_hertz(), 0.0);
-    let frequency = selected(RtMask1::LOOP_FREQUENCY);
+    let frequency = selected();
     assert_eq!(frequency.control_frequency(), frequency_hz);
-    assert_f32_eq!(frequency.remote_input().as_ratio(), 0.0);
+    assert_f32_eq!(frequency.remote_input().as_ratio(), 0.75);
 }
 
 #[test]

@@ -189,11 +189,16 @@ pub(in crate::package) fn info(
     reply: &mut AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let gnss = fw
-        .gnss()
-        .snapshot()
-        .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable);
-    let recorder = shared.recorder_status.load() != RecorderStatus::Unavailable;
+    let (recorder, gnss) = if crate::protocol::info_request_uses_v2_response(payload) {
+        (
+            shared.recorder_status.load() != RecorderStatus::Unavailable,
+            fw.gnss()
+                .snapshot()
+                .is_ok_and(|sample| sample.sample_time() != vescpkg_rs::SampleTime::Unavailable),
+        )
+    } else {
+        (false, false)
+    };
     let flags = shared.runtime_flags();
     let (mode, internal) = (flags.hardware_led_mode_id(), flags.internal_leds_capable());
     reply
@@ -304,7 +309,7 @@ pub(in crate::package) fn realtime_selected(
     };
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
-    let live = selected_live_values(mask1, imu.imu_frequency, details.remote_input);
+    let live = selected_live_values(imu.imu_frequency, details.remote_input);
     let mut sampled = FloatOutBoyAllDataLiveValues::default();
     sample_telemetry_into(data, telemetry, mask1, mask2, &mut sampled);
     reply
@@ -318,18 +323,12 @@ pub(in crate::package) fn realtime_selected(
 }
 
 fn selected_live_values(
-    mask1: RtMask1,
     frequency: vescpkg_rs::SampleRate,
     remote: SignedRatio,
 ) -> FloatOutBoyRealtimeLiveValues {
-    let mut live = FloatOutBoyRealtimeLiveValues::default();
-    if mask1.contains(RtMask1::LOOP_FREQUENCY) {
-        live = live.with_control_frequency(frequency);
-    }
-    if mask1.contains(RtMask1::REMOTE_INPUT) {
-        live = live.with_remote_input(remote);
-    }
-    live
+    FloatOutBoyRealtimeLiveValues::default()
+        .with_control_frequency(frequency)
+        .with_remote_input(remote)
 }
 
 #[cfg(test)]

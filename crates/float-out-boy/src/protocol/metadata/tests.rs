@@ -1,6 +1,6 @@
 use super::{
     FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
-    SYSTEM_TICK_RATE_HZ, encode_float_out_boy_info_response_into,
+    SYSTEM_TICK_RATE_HZ, encode_float_out_boy_info_response_into, info_request_uses_v2_response,
     write_float_out_boy_realtime_data_ids_response,
 };
 
@@ -92,6 +92,14 @@ fn unknown_info_version_uses_v2_without_echoing_flags() {
 
     assert_eq!(&bytes[..4], &[101, 0, 2, 0]);
     assert_eq!(bytes.len(), FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN);
+}
+
+#[test]
+fn info_version_selection_keeps_unknown_versions_on_lazy_v2_path() {
+    assert!(!info_request_uses_v2_response(&[]));
+    assert!(!info_request_uses_v2_response(&[1]));
+    assert!(info_request_uses_v2_response(&[2]));
+    assert!(info_request_uses_v2_response(&[99, 0xff]));
 }
 
 #[test]

@@ -7,6 +7,7 @@
 mod all_data;
 mod footpad;
 mod metadata;
+pub(crate) use self::metadata::info_request_uses_v2_response;
 mod realtime;
 mod realtime_encoder;
 mod ride_state;
