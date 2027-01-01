@@ -703,7 +703,19 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     /// in-progress or overlapping write.
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        Some(f(self.read_into_uninit(&mut MaybeUninit::uninit())?))
+        self.read_with_version(|_, value| f(value))
+    }
+
+    /// Borrow a snapshot and its matching version, retrying up to eight times.
+    /// Returns `None` on contention. A separate `version()` call could observe
+    /// a newer publication than the one passed to the reader.
+    #[must_use]
+    pub fn read_with_version<R>(&self, f: impl FnOnce(SeqlockVersion<Tag>, &T) -> R) -> Option<R> {
+        let mut scratch = MaybeUninit::uninit();
+        let (seq, value) = self
+            .read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), &mut scratch)
+            .ok()??;
+        Some(f(SeqlockVersion(seq, PhantomData), value))
     }
 
     /// Read the stored value through exclusive mutable access without touching
@@ -1888,6 +1900,25 @@ mod tests {
         holder.words_shared.write_ref_shared(&[7, 8, 9]);
         assert_eq!(holder.words_shared.read(), Some([7, 8, 9]));
         assert_eq!(holder.words_shared.sequence(), 2);
+    }
+
+    #[test]
+    fn versioned_borrow_tracks_the_snapshot_across_contention_and_wrap() {
+        let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(10);
+        lock.core.seq.store(u32::MAX - 1, Ordering::Release);
+        let prior = lock.version();
+        assert_eq!(lock.read_with_version(|v, n| (v, *n)), Some((prior, 10)));
+        lock.core.seq.store(u32::MAX, Ordering::Release);
+        assert_eq!(
+            lock.read_with_version(|_, _| panic!("writer active")),
+            None::<()>
+        );
+        lock.core.seq.store(u32::MAX - 1, Ordering::Release);
+        lock.write(&mut perm, 25);
+        assert_eq!(
+            lock.read_with_version(|v, n| (v, *n)),
+            Some((SeqlockVersion::INITIAL, 25))
+        );
     }
 
     #[test]
