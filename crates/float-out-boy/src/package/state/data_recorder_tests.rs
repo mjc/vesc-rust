@@ -944,10 +944,12 @@ fn engage_restart_excludes_queued_imu_samples() {
 
 #[test]
 fn restart_waits_for_old_capture_even_when_session_wraps() {
+    use crate::protocol::FloatOutBoyDataRecorderFlags as Flags;
     use core::sync::atomic::Ordering;
     let state = FloatOutBoyPackageState::new(sample_all_data_payloads());
     let (shared, mut imu, _, _) = FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut io = NoSlowIo::new_for_test();
+    assert!(shared.data_recorder_flags_lock_free().is_empty());
     request(&shared, Command::DataRecord, &[1, 4, 2]);
     request(&shared, Command::DataRecord, &[1, 1, 1]);
     let mut sampler = super::RecorderSampler::default();
@@ -976,12 +978,14 @@ fn restart_waits_for_old_capture_even_when_session_wraps() {
     shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut io));
     assert_eq!(shared.recorder_queue.len(), 1);
     assert!(shared.recorder_status.load().schedule().is_none());
+    assert_eq!(shared.data_recorder_flags_lock_free(), Flags::RECORDING);
     shared
         .recorder_capture_active
         .store(false, Ordering::SeqCst);
     shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut io));
     assert!(shared.recorder_queue.is_empty());
     assert!(shared.recorder_status.load().schedule().is_some());
+    assert_eq!(shared.data_recorder_flags_lock_free(), Flags::RECORDING);
     assert!(shared.recorder_reset_phase.load(Ordering::SeqCst));
     sample(&mut sampler, &mut imu.recorder_tx, 20);
     assert!(shared.recorder_queue.is_empty());

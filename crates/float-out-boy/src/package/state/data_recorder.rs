@@ -412,10 +412,13 @@ impl FloatOutBoyShared {
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {
-        if self.recorder_status.load().schedule().is_some() {
-            FloatOutBoyDataRecorderFlags::RECORDING
-        } else {
-            FloatOutBoyDataRecorderFlags::empty()
+        // A restart closes the IMU schedule while the old capture finishes,
+        // but the SDK has already started the new recording.
+        match self.recorder_status.load() {
+            RecorderStatus::UNAVAILABLE | RecorderStatus::IDLE => {
+                FloatOutBoyDataRecorderFlags::empty()
+            }
+            _ => FloatOutBoyDataRecorderFlags::RECORDING,
         }
     }
 
@@ -511,6 +514,7 @@ mod recorder_status_tests {
         for status in [
             RecorderStatus::UNAVAILABLE,
             RecorderStatus::IDLE,
+            RecorderStatus::RESTARTING,
             RecorderStatus::recording(u16::MAX, core::num::NonZeroU8::MAX),
         ] {
             assert_eq!(RecorderStatus::unpack_u32(status.pack_u32()), status);
