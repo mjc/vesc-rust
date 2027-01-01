@@ -733,6 +733,14 @@ impl AxisMahony {
         }
     }
 
+    /// Reset orientation and acceleration smoothing while retaining configured gains.
+    pub fn reset_orientation(&mut self, orientation: ImuOrientation) {
+        *self = Self {
+            feedback: self.feedback,
+            ..Self::from_orientation(orientation)
+        };
+    }
+
     /// Configure pitch and roll feedback; yaw uses their midpoint.
     pub fn configure(&mut self, pitch: MahonyPitchGain, roll: MahonyRollGain) {
         self.feedback = [

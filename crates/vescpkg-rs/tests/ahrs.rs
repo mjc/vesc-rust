@@ -62,6 +62,21 @@ fn axis_sample(period: f32, acceleration: [f32; 3], rate: [f32; 3]) -> ImuReadSa
 }
 
 #[test]
+fn axis_reset_clears_motion_history_and_keeps_configured_feedback() {
+    let mut fresh = AxisMahony::default();
+    fresh.configure(MahonyPitchGain::new(4.0), MahonyRollGain::new(2.0));
+    let mut running = fresh;
+    running.update(
+        axis_sample(0.01, [0.0, 0.0, 2.0], [0.3, -0.2, 0.1]),
+        Ratio::from_ratio_const(0.1),
+        0.02,
+    );
+    assert_ne!(running, fresh);
+    running.reset_orientation(fresh.orientation());
+    assert_eq!(running, fresh);
+}
+
+#[test]
 fn axis_mahony_preserves_refloat_projection_gains_and_trajectory() {
     let mut filter = AxisMahony::from_orientation(ImuOrientation::from_quaternion(
         ImuQuaternion::from_components(

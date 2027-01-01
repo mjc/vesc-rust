@@ -359,7 +359,6 @@ pub(in crate::package) struct ImuCore {
     last_imu_rate_epoch: u32,
     last_imu_check_epoch: u32,
     sample_seq: u32,
-    last_sample_ticks: SystemInstant,
 }
 
 impl ImuCore {
@@ -375,7 +374,6 @@ impl ImuCore {
                 last_imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
                 last_imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
                 sample_seq: vescpkg_rs::pin_init::zeroed(),
-                last_sample_ticks: vescpkg_rs::pin_init::zeroed(),
                 last_control: vescpkg_rs::init_zeroed_in_place!(ActiveControl {
                     zeroed {
                         fast: MainToImuFast::default_in_place(),
@@ -396,28 +394,22 @@ impl ImuCore {
         })
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn apply_control_update(&mut self, events: Option<&MainToImuEventsPayload>) {
+    fn configure_filter(&mut self) {
         let cfg = &self.last_control.cfg;
-        if let Some(events) = events.filter(|e| e.filter_init_epoch != self.last_filter_init_epoch)
-        {
-            self.last_filter_init_epoch = events.filter_init_epoch;
-            self.balance_filter = BalanceFilter::from_orientation(events.filter_init_orientation);
-            self.balance_filter
-                .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
-            self.balance_filter_accel_smoothing =
-                balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
-        } else if (cfg.mahony_kp, cfg.mahony_kp_roll) != self.balance_filter.configured_gains() {
-            self.balance_filter
-                .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
-        }
-
-        if let Some(events) = events {
-            self.apply_events(events);
-        }
+        self.balance_filter
+            .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn apply_events(&mut self, events: &MainToImuEventsPayload) {
+        if events.filter_init_epoch != self.last_filter_init_epoch {
+            self.last_filter_init_epoch = events.filter_init_epoch;
+            self.balance_filter
+                .reset_orientation(events.filter_init_orientation);
+            self.balance_filter_accel_smoothing =
+                balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
+        }
+
         if events.imu_rate_epoch != self.last_imu_rate_epoch {
             self.last_imu_rate_epoch = events.imu_rate_epoch;
             let start = imu_start_frequency(events.configured_imu_rate);
@@ -457,8 +449,9 @@ impl ImuCore {
         }
     }
 
-    pub(in crate::package) fn telemetry_snapshot(
+    fn telemetry_snapshot(
         &self,
+        last_sample_ticks: SystemInstant,
         balance_pitch: Angle,
         roll: Angle,
         pitch: Angle,
@@ -473,7 +466,7 @@ impl ImuCore {
             imu_frequency: self.imu_frequency.frequency(),
             imu_filter_frequency: self.imu_frequency.filter_frequency(),
             latency_excess_ms: self.latency_tracker.excess_ms(),
-            last_sample_ticks: self.last_sample_ticks,
+            last_sample_ticks,
             brake_timer_ticks: self.motor_control.brake_timer_ticks(),
             parking_brake_active: self.motor_control.parking_brake_active(),
             sample_seq: self.sample_seq,
@@ -497,7 +490,7 @@ impl ImuCore {
             .update(imu_ready, entered_at, sample.period());
         if super::state::FloatOutBoyPackageState::accept_imu_callback_sample(age) {
             let frame = self.run_control_sample_cached(sample, pitch, roll, motor, now);
-            Some(AcceptedSample { now, frame })
+            Some(AcceptedSample { frame })
         } else {
             None
         }
@@ -513,7 +506,6 @@ impl ImuCore {
     ) -> ImuToMainTelemetry {
         let fast = &self.last_control.fast;
         let cfg = &self.last_control.cfg;
-        self.last_sample_ticks = now;
         self.sample_seq = self.sample_seq.wrapping_add(1);
         self.imu_frequency.update(sample.period());
         self.balance_filter
@@ -585,13 +577,12 @@ impl ImuCore {
             now,
         );
 
-        self.telemetry_snapshot(balance_pitch, roll, pitch)
+        self.telemetry_snapshot(now, balance_pitch, roll, pitch)
     }
 }
 
 pub struct FloatOutBoyImuRead {
     core: ImuCore,
-    staging_events: MainToImuEventsPayload,
     last_control_seq: vescpkg_rs::SeqlockVersion<MainWriterTag>,
     imu_tx: WriterPerm<ImuToMainTag>,
     recorder_tx: ProducerPerm<RecorderProdTag>,
@@ -604,7 +595,6 @@ impl FloatOutBoyImuRead {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyImuRead {
             zeroed {
                 core: ImuCore::default_in_place(),
-                staging_events: MainToImuEventsPayload::default_in_place(),
             },
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
@@ -613,12 +603,16 @@ impl FloatOutBoyImuRead {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn read_matching<'a, T: vescpkg_rs::SeqlockField, Tag>(
-        source: &vescpkg_rs::Seqlock<T, Tag>,
-        version: vescpkg_rs::SeqlockVersion<Tag>,
-        dst: &'a mut T,
-    ) -> Option<&'a T> {
-        source.try_read_into_at_version(version, dst).then_some(dst)
+    fn refresh_config(&mut self, shared: &FloatOutBoyShared, fast: &MainToImuFast) -> Option<()> {
+        let control = &mut self.core.last_control;
+        if fast.cfg_ver != control.fast.cfg_ver {
+            shared
+                .main_to_imu_cfg
+                .try_read_into_at_version(fast.cfg_ver, &mut control.cfg)
+                .then_some(())?;
+            self.core.configure_filter();
+        }
+        Some(())
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -626,24 +620,21 @@ impl FloatOutBoyImuRead {
         shared
             .main_to_imu
             .try_with_update(self.last_control_seq, |seq, fast| {
-                let control = &mut self.core.last_control;
-                // Stage events first. The config read is the final fallible operation
-                // and writes its destination only once the version matches.
-                let events = if fast.events_ver == control.fast.events_ver {
-                    None
+                // A failed config read must discard the matching events too.
+                if fast.events_ver == self.core.last_control.fast.events_ver {
+                    self.refresh_config(shared, fast)?;
                 } else {
-                    Some(Self::read_matching(
-                        &shared.main_to_imu_events,
+                    shared.main_to_imu_events.try_with_at_version(
                         fast.events_ver,
-                        &mut self.staging_events,
-                    )?)
-                };
-                if fast.cfg_ver != control.fast.cfg_ver {
-                    Self::read_matching(&shared.main_to_imu_cfg, fast.cfg_ver, &mut control.cfg)?;
+                        |events| {
+                            self.refresh_config(shared, fast)?;
+                            self.core.apply_events(events);
+                            Some(())
+                        },
+                    )??;
                 }
-                control.fast = *fast;
+                self.core.last_control.fast = *fast;
                 self.last_control_seq = seq;
-                self.core.apply_control_update(events);
                 Some(())
             })
             .flatten()
@@ -670,7 +661,6 @@ impl FloatOutBoyImuRead {
 
 /// Only a fresh sample can produce a frame. Publishing consumes it.
 pub(in crate::package) struct AcceptedSample {
-    now: SystemInstant,
     frame: ImuToMainTelemetry,
 }
 
@@ -686,7 +676,7 @@ impl AcceptedSample {
         if shared.recorder_status.load() == super::state::RecorderStatus::Recording {
             let _ = shared.recorder_queue.push(
                 recorder_tx,
-                RecorderSampleFrame::from_imu(self.now, &self.frame),
+                RecorderSampleFrame::from_imu(self.frame.last_sample_ticks, &self.frame),
             );
         }
     }

@@ -1,6 +1,6 @@
 use super::{
     FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuTone, ImuToneCommand,
-    MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
+    MainToImuConfigPayload, MainToImuControl, MainToImuFast,
 };
 use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
@@ -12,7 +12,7 @@ use vescpkg_rs::*;
 
 impl super::AcceptedSample {
     pub(in crate::package) fn into_parts(self) -> (SystemInstant, ImuToMainTelemetry) {
-        (self.now, self.frame)
+        (self.frame.last_sample_ticks, self.frame)
     }
 }
 
@@ -33,7 +33,8 @@ impl ImuCore {
     pub(in crate::package) fn apply_control(&mut self, control: &MainToImuControl) {
         self.last_control.fast = control.fast;
         self.last_control.cfg = control.cfg;
-        self.apply_control_update(Some(&control.events));
+        self.configure_filter();
+        self.apply_events(&control.events);
     }
 }
 
@@ -41,7 +42,6 @@ impl FloatOutBoyImuRead {
     pub(in crate::package) fn from_perms_for_test(perms: ImuChannelPerms) -> Self {
         Self {
             core: ImuCore::new(),
-            staging_events: MainToImuEventsPayload::default(),
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
@@ -291,9 +291,7 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 
 #[test]
 fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
-    use super::{
-        FloatOutBoyImuRead, MainToImuConfigPayload, MainToImuEventsPayload, MainToImuFast,
-    };
+    use super::MainToImuEventsPayload;
     use crate::package::FloatOutBoyShared;
 
     let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
@@ -308,6 +306,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let baseline_seq = imu.last_control_seq;
     let next_events_payload = MainToImuEventsPayload {
         balance_reset_epoch: 42,
+        filter_init_epoch: 17,
         ..MainToImuEventsPayload::default()
     };
     let next_events_ver = shared
@@ -371,6 +370,11 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         34.5
     );
     assert_eq!(imu.core.last_balance_reset_epoch, 42);
+    assert_eq!(imu.core.last_filter_init_epoch, 17);
+    assert_eq!(
+        imu.core.balance_filter.configured_gains().0,
+        next_cfg_payload.mahony_kp
+    );
     assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
     assert_eq!(imu.core.last_control.fast.cfg_ver, next_cfg_ver);
     assert_eq!(imu.core.last_control.fast.events_ver, next_events_ver);
@@ -397,6 +401,33 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         imu.core.balance_filter.configured_gains().0,
         gains_only.mahony_kp
     );
+    assert_eq!(imu.core.move_integral, MotorTorque::from_newton_meters(3.0));
+}
+
+#[test]
+fn event_only_reset_preserves_gains_and_integrator() {
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, imu_perms, _, mut tokens) =
+        crate::package::FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
+    assert!(imu.refresh_control(&shared));
+    imu.core.move_integral = MotorTorque::from_newton_meters(3.0);
+    let gains = imu.core.balance_filter.configured_gains();
+    let mut events = shared.main_to_imu_events.try_read().unwrap();
+    events.filter_init_epoch = 18;
+    let events_ver = shared
+        .main_to_imu_events
+        .write_ref_version(&mut tokens.main_seed.tx.events_tx, &events);
+    shared.main_to_imu.write_ref(
+        &mut tokens.main_seed.tx.tx,
+        &MainToImuFast {
+            events_ver,
+            ..imu.core.last_control.fast
+        },
+    );
+    assert!(imu.refresh_control(&shared));
+    assert_eq!(imu.core.last_filter_init_epoch, 18);
+    assert_eq!(imu.core.balance_filter.configured_gains(), gains);
     assert_eq!(imu.core.move_integral, MotorTorque::from_newton_meters(3.0));
 }
 

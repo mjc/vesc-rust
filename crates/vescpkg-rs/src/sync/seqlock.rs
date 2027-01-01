@@ -529,35 +529,35 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         .is_some()
     }
 
+    /// Borrow the expected committed snapshot in one wait-free attempt.
+    /// A mismatch or overlapping write skips `accept` entirely.
+    #[inline]
+    pub fn try_with_at_version<R>(
+        &self,
+        expected: SeqlockVersion<Tag>,
+        accept: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let seq = self.core.begin_read()?;
+        if seq != expected.0 {
+            return None;
+        }
+        let value = T::load_relaxed(&self.storage);
+        self.core.commit_read(seq).then(|| accept(&value))
+    }
+
     /// Attempt a single wait-free read of the expected committed version.
     #[inline]
     #[must_use]
     pub fn try_read_at_version(&self, expected: SeqlockVersion<Tag>) -> Option<T> {
-        let seq1 = self.core.begin_read()?;
-        if seq1 != expected.0 {
-            return None;
-        }
-        let value = T::load_relaxed(&self.storage);
-        self.core.commit_read(seq1).then_some(value)
+        self.try_with_at_version(expected, |value| *value)
     }
 
     /// Attempt a single wait-free read of the expected committed version into `dst`.
     #[inline]
     #[must_use]
     pub fn try_read_into_at_version(&self, expected: SeqlockVersion<Tag>, dst: &mut T) -> bool {
-        let Some(seq1) = self.core.begin_read() else {
-            return false;
-        };
-        if seq1 != expected.0 {
-            return false;
-        }
-        let value = T::load_relaxed(&self.storage);
-        if self.core.commit_read(seq1) {
-            *dst = value;
-            true
-        } else {
-            false
-        }
+        self.try_with_at_version(expected, |value| *dst = *value)
+            .is_some()
     }
 
     /// Read a changed snapshot, retrying up to 8 times on overlapping writes.
@@ -1090,6 +1090,13 @@ mod tests {
         let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(11);
         let initial = lock.version();
         let committed = lock.write_version(&mut perm, 22);
+        let mut observed = None;
+        assert_eq!(
+            lock.try_with_at_version(initial, |v| observed = Some(*v)),
+            None
+        );
+        assert_eq!(observed, None);
+        assert_eq!(lock.try_with_at_version(committed, |v| *v + 1), Some(23));
         assert_eq!(lock.try_read_at_version(initial), None);
         let mut dst = 99;
         assert!(!lock.try_read_into_at_version(initial, &mut dst));
