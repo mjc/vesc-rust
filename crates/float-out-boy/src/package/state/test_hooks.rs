@@ -303,13 +303,14 @@ impl FloatOutBoyPackageState {
     ) -> Option<(SystemInstant, RecorderSampleFrame)> {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let (accepted, now, frame) = self
+        let (now, frame) = self
             .test_imu
-            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
+            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, (clock, motor))?
+            .into_parts();
         if let Some(sample) = frame.published() {
             self.ingest_imu_telemetry(sample);
         }
-        accepted.then(|| (now, RecorderSampleFrame::from_imu(now, &frame)))
+        Some((now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
     pub(crate) fn handle_imu_control_sample(
@@ -336,9 +337,9 @@ impl FloatOutBoyPackageState {
     ) {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let mut frame = imu_callback::ImuToMainTelemetry::default();
-        self.test_imu
-            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now, &mut frame);
+        let frame = self
+            .test_imu
+            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now);
         if let Some(sample) = frame.published() {
             self.ingest_imu_telemetry(sample);
         }

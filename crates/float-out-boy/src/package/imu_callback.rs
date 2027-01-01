@@ -190,28 +190,6 @@ impl MainToImuFast {
             parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
         })
     }
-
-    fn empty_staging_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(MainToImuFast {
-            zeroed {
-                brake_current: vescpkg_rs::pin_init::zeroed(),
-                setpoint_board: vescpkg_rs::pin_init::zeroed(),
-                setpoint_brake_tilt: vescpkg_rs::pin_init::zeroed(),
-                electrical_speed: vescpkg_rs::pin_init::zeroed(),
-                motor_current: vescpkg_rs::pin_init::zeroed(),
-                vehicle_speed: vescpkg_rs::pin_init::zeroed(),
-                smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed(),
-                traction_control: vescpkg_rs::pin_init::zeroed(),
-            },
-            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            motor_current_limits: DirectionalCurrentLimits::default(),
-            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
-            move_target: None,
-            ride_state: FloatOutBoyRideState::default(),
-            parking_brake_mode: ParkingBrakeMode::default(),
-        })
-    }
 }
 
 impl Default for MainToImuFast {
@@ -345,30 +323,14 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
 
-impl ImuToMainTelemetry {
-    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
-        vescpkg_rs::init_zeroed_in_place!(ImuToMainTelemetry {
-            zeroed {
-                balance_current: vescpkg_rs::pin_init::zeroed(),
-                booster_torque: vescpkg_rs::pin_init::zeroed(),
-                balance_pitch: vescpkg_rs::pin_init::zeroed(),
-                roll: vescpkg_rs::pin_init::zeroed(),
-                pitch: vescpkg_rs::pin_init::zeroed(),
-                imu_elapsed: vescpkg_rs::pin_init::zeroed(),
-                imu_frequency: vescpkg_rs::pin_init::zeroed(),
-                imu_filter_frequency: vescpkg_rs::pin_init::zeroed(),
-                latency_excess_ms: vescpkg_rs::pin_init::zeroed(),
-                last_sample_ticks: vescpkg_rs::pin_init::zeroed(),
-                brake_timer_ticks: vescpkg_rs::pin_init::zeroed(),
-                parking_brake_active: vescpkg_rs::pin_init::zeroed(),
-                sample_seq: vescpkg_rs::pin_init::zeroed(),
-                applied_balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
-            }
-        })
-    }
+/// Control inputs retained between samples. Events are consumed on commit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveControl {
+    fast: MainToImuFast,
+    cfg: MainToImuConfigPayload,
 }
 
-/// Complete control snapshot cached inside [`ImuCore`].
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MainToImuControl {
     pub(in crate::package) fast: MainToImuFast,
@@ -390,7 +352,7 @@ pub(in crate::package) struct ImuCore {
     pub(in crate::package) imu_frequency: FrequencyTracker,
     pub(in crate::package) balance_filter_accel_smoothing: Ratio,
     pub(in crate::package) move_integral: MotorTorque,
-    pub(in crate::package) last_control: MainToImuControl,
+    last_control: ActiveControl,
     last_balance_reset_epoch: u32,
     last_filter_init_epoch: u32,
     last_tone_seq: u32,
@@ -414,11 +376,10 @@ impl ImuCore {
                 last_imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
                 sample_seq: vescpkg_rs::pin_init::zeroed(),
                 last_sample_ticks: vescpkg_rs::pin_init::zeroed(),
-                last_control: vescpkg_rs::init_zeroed_in_place!(MainToImuControl {
+                last_control: vescpkg_rs::init_zeroed_in_place!(ActiveControl {
                     zeroed {
                         fast: MainToImuFast::default_in_place(),
                         cfg: MainToImuConfigPayload::default_in_place(),
-                        events: MainToImuEventsPayload::default_in_place(),
                     },
                 }),
             },
@@ -436,10 +397,10 @@ impl ImuCore {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_cached_control(&mut self) {
+    fn apply_control_update(&mut self, events: Option<&MainToImuEventsPayload>) {
         let cfg = &self.last_control.cfg;
-        let events = &self.last_control.events;
-        if events.filter_init_epoch != self.last_filter_init_epoch {
+        if let Some(events) = events.filter(|e| e.filter_init_epoch != self.last_filter_init_epoch)
+        {
             self.last_filter_init_epoch = events.filter_init_epoch;
             self.balance_filter = BalanceFilter::from_orientation(events.filter_init_orientation);
             self.balance_filter
@@ -451,6 +412,12 @@ impl ImuCore {
                 .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
         }
 
+        if let Some(events) = events {
+            self.apply_events(events);
+        }
+    }
+
+    fn apply_events(&mut self, events: &MainToImuEventsPayload) {
         if events.imu_rate_epoch != self.last_imu_rate_epoch {
             self.last_imu_rate_epoch = events.imu_rate_epoch;
             let start = imu_start_frequency(events.configured_imu_rate);
@@ -515,49 +482,25 @@ impl ImuCore {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn handle_callback_sample_into(
+    pub(in crate::package) fn handle_callback_sample(
         &mut self,
         sample: ImuReadSample,
         imu_ready: bool,
         (pitch, roll): (Angle, Angle),
         sampled_at: HighResInstant,
         (clock, motor): (FirmwareClock, FirmwareMotorOutput),
-        out: &mut ImuToMainTelemetry,
-    ) -> Option<SystemInstant> {
+    ) -> Option<AcceptedSample> {
         let entered_at = clock.high_res_now();
         let now = clock.now();
         let age = clock.high_res_elapsed_since(sampled_at);
         self.latency_tracker
             .update(imu_ready, entered_at, sample.period());
         if super::state::FloatOutBoyPackageState::accept_imu_callback_sample(age) {
-            self.run_control_sample_cached(sample, pitch, roll, motor, now, out);
-            Some(now)
+            let frame = self.run_control_sample_cached(sample, pitch, roll, motor, now);
+            Some(AcceptedSample { now, frame })
         } else {
-            *out = self.telemetry_snapshot(self.balance_filter.pitch(), roll, pitch);
             None
         }
-    }
-
-    #[cfg(test)]
-    pub(in crate::package) fn handle_callback_sample(
-        &mut self,
-        sample: ImuReadSample,
-        imu_ready: bool,
-        attitude: (Angle, Angle),
-        sampled_at: HighResInstant,
-        clock: FirmwareClock,
-        motor: FirmwareMotorOutput,
-    ) -> (bool, SystemInstant, ImuToMainTelemetry) {
-        let mut frame = ImuToMainTelemetry::default();
-        let now = self.handle_callback_sample_into(
-            sample,
-            imu_ready,
-            attitude,
-            sampled_at,
-            (clock, motor),
-            &mut frame,
-        );
-        (now.is_some(), now.unwrap_or_else(|| clock.now()), frame)
     }
 
     pub(in crate::package) fn run_control_sample_cached(
@@ -567,8 +510,7 @@ impl ImuCore {
         imu_roll: Angle,
         motor: FirmwareMotorOutput,
         now: SystemInstant,
-        out: &mut ImuToMainTelemetry,
-    ) {
+    ) -> ImuToMainTelemetry {
         let fast = &self.last_control.fast;
         let cfg = &self.last_control.cfg;
         self.last_sample_ticks = now;
@@ -643,15 +585,13 @@ impl ImuCore {
             now,
         );
 
-        *out = self.telemetry_snapshot(balance_pitch, roll, pitch);
+        self.telemetry_snapshot(balance_pitch, roll, pitch)
     }
 }
 
 pub struct FloatOutBoyImuRead {
     core: ImuCore,
-    staging_fast: MainToImuFast,
     staging_events: MainToImuEventsPayload,
-    telemetry_buf: ImuToMainTelemetry,
     last_control_seq: vescpkg_rs::SeqlockVersion<MainWriterTag>,
     imu_tx: WriterPerm<ImuToMainTag>,
     recorder_tx: ProducerPerm<RecorderProdTag>,
@@ -664,9 +604,7 @@ impl FloatOutBoyImuRead {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyImuRead {
             zeroed {
                 core: ImuCore::default_in_place(),
-                staging_fast: MainToImuFast::empty_staging_in_place(),
                 staging_events: MainToImuEventsPayload::default_in_place(),
-                telemetry_buf: ImuToMainTelemetry::default_in_place(),
             },
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
@@ -698,41 +636,66 @@ impl FloatOutBoyImuRead {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn refresh_control(&mut self, shared: &FloatOutBoyShared) -> bool {
-        let mut seq = self.last_control_seq;
-        if !shared
+        shared
             .main_to_imu
-            .try_read_into_if_updated(&mut seq, &mut self.staging_fast)
-        {
-            return false;
-        }
-        let cfg_ver = self.staging_fast.cfg_ver;
-        let events_ver = self.staging_fast.events_ver;
-        let events_changed = events_ver != self.core.last_control.fast.events_ver;
-        if events_changed && !self.read_matching_events_into_staging(shared, events_ver) {
-            return false;
-        }
-        if cfg_ver != self.core.last_control.fast.cfg_ver
-            && !self.try_apply_matching_cfg(shared, cfg_ver)
-        {
-            return false;
-        }
-        if events_changed {
-            self.core.last_control.events = self.staging_events;
-        }
-        self.core.last_control.fast = self.staging_fast;
-        self.last_control_seq = seq;
-        true
+            .try_with_update(self.last_control_seq, |seq, fast| {
+                let cfg_ver = fast.cfg_ver;
+                let events_ver = fast.events_ver;
+                let events_changed = events_ver != self.core.last_control.fast.events_ver;
+                if events_changed && !self.read_matching_events_into_staging(shared, events_ver) {
+                    return false;
+                }
+                if cfg_ver != self.core.last_control.fast.cfg_ver
+                    && !self.try_apply_matching_cfg(shared, cfg_ver)
+                {
+                    return false;
+                }
+                self.core.last_control.fast = *fast;
+                self.last_control_seq = seq;
+                self.core
+                    .apply_control_update(events_changed.then_some(&self.staging_events));
+                true
+            })
+            .unwrap_or(false)
     }
 
+    fn process_sample(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        sample: ImuReadSample,
+        imu_ready: bool,
+        attitude: (Angle, Angle),
+        sampled_at: HighResInstant,
+        io: (FirmwareClock, FirmwareMotorOutput),
+    ) {
+        if let Some(accepted) = self
+            .core
+            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, io)
+        {
+            accepted.publish(shared, &mut self.imu_tx, &mut self.recorder_tx);
+        }
+    }
+}
+
+/// Only a fresh sample can produce a frame. Publishing consumes it.
+pub(in crate::package) struct AcceptedSample {
+    now: SystemInstant,
+    frame: ImuToMainTelemetry,
+}
+
+impl AcceptedSample {
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn publish_outputs(&mut self, shared: &FloatOutBoyShared, now: SystemInstant) {
-        shared
-            .imu_to_main
-            .write_ref(&mut self.imu_tx, &self.telemetry_buf);
+    fn publish(
+        self,
+        shared: &FloatOutBoyShared,
+        imu_tx: &mut WriterPerm<ImuToMainTag>,
+        recorder_tx: &mut ProducerPerm<RecorderProdTag>,
+    ) {
+        shared.imu_to_main.write_ref(imu_tx, &self.frame);
         if shared.recorder_status.load() == super::state::RecorderStatus::Recording {
             let _ = shared.recorder_queue.push(
-                &mut self.recorder_tx,
-                RecorderSampleFrame::from_imu(now, &self.telemetry_buf),
+                recorder_tx,
+                RecorderSampleFrame::from_imu(self.now, &self.frame),
             );
         }
     }
@@ -754,28 +717,21 @@ impl vescpkg_rs::ImuReadHandler<FloatOutBoyShared> for FloatOutBoyImuRead {
         let attitude = imu.try_attitude();
         let motor = fw.motor();
 
-        // 100% lock-free: fast-path skips copying MainToImuControl when unchanged;
-        // on a torn read, falls back to self.core.last_control without waiting.
-        if self.refresh_control(shared) {
-            self.core.apply_cached_control();
-        }
+        // Keep the previous control on any torn or mismatched read.
+        self.refresh_control(shared);
 
         let Some(attitude) = attitude else {
             return;
         };
 
-        let now = self.core.handle_callback_sample_into(
+        self.process_sample(
+            shared,
             sample,
             imu_ready,
             attitude,
             sampled_at,
             (clock, motor),
-            &mut self.telemetry_buf,
         );
-
-        if let Some(now) = now {
-            self.publish_outputs(shared, now);
-        }
     }
 }
 
