@@ -99,7 +99,7 @@ fn copy_prefix(dst: &mut [u8], src: &[u8]) -> usize {
 
 pub(super) fn configured_brightness(
     config: &crate::config::FloatOutBoyConfig,
-    status: crate::leds::FloatOutBoyLedRuntimeStatus,
+    status: LightsStatus,
 ) -> [u8; 3] {
     if !status.enabled {
         return [0; 3];
@@ -347,17 +347,6 @@ pub(in crate::package) fn battery(
     reply.write_bytes(bytes.get(..len).unwrap_or(&[])).is_ok()
 }
 
-pub(in crate::package) fn encode_lights_control_response(
-    enabled: bool,
-    headlights_enabled: bool,
-) -> [u8; 3] {
-    LightsStatus {
-        enabled,
-        headlights_enabled,
-    }
-    .encode_app_data()
-}
-
 impl FloatOutBoyPackageState {
     pub(in crate::package) fn external_leds_enabled(&self) -> bool {
         self.config.hardware_led_mode().uses_external_leds()
@@ -382,18 +371,11 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn apply_lights_control_command(
         &mut self,
-        mask: u8,
-        value: u8,
+        update: super::LedRuntimeOverrides,
         seq: u8,
-    ) -> crate::leds::FloatOutBoyLedRuntimeStatus {
-        if mask != 0 {
-            self.set_led_runtime_overrides(
-                (mask & 1 != 0).then_some(value & 1 != 0),
-                (mask & 2 != 0).then_some(value & 2 != 0),
-            );
-        }
-        self.lights_cmd_ack = seq & 0x3f;
-        self.led_runtime_status()
+    ) {
+        self.set_led_runtime_overrides(update);
+        self.lights_cmd_ack = seq;
     }
 
     #[cfg(test)]

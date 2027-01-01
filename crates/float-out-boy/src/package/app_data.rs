@@ -7,7 +7,7 @@ mod replies;
 
 use super::FloatOutBoyShared;
 use super::state::lcm::{EnabledLcm, LcmSyncSnapshot};
-use super::state::{AppDataChannelPerms, lcm};
+use super::state::{AppDataChannelPerms, LedRuntimeOverrides, lcm};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
@@ -66,8 +66,12 @@ impl OtherTune {
 pub(in crate::package) enum MainCommand {
     CfgSave,
     CfgRestore,
-    Lock { disabled: bool },
-    Handtest { enabled: bool },
+    Lock {
+        disabled: bool,
+    },
+    Handtest {
+        enabled: bool,
+    },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
     TuneTilt(TiltTune),
@@ -76,7 +80,10 @@ pub(in crate::package) enum MainCommand {
     ChargingState(ChargingStateCommand),
     Remote(i8),
     AlertsClearFatal,
-    LightsControl { mask: u8, value: u8, seq: u8 },
+    LightsControl {
+        update: LedRuntimeOverrides,
+        seq: u8,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<MainCommand>() <= 16);
@@ -100,8 +107,7 @@ impl MainCommand {
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
-    lights_override_mask: u8,
-    lights_override_value: u8,
+    pending_lights: LedRuntimeOverrides,
     lights_cmd_seq: u8,
     tune_order: u8,
 }
@@ -113,8 +119,7 @@ impl FloatOutBoyAppData {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
             lcm: lcm::LcmState::init_in_place(),
             main_cmd_tx: perms.main_cmd_tx,
-            lights_override_mask: 0,
-            lights_override_value: 0,
+            pending_lights: LedRuntimeOverrides::default(),
             lights_cmd_seq: 0,
             tune_order: 0,
         })
@@ -265,46 +270,24 @@ fn handle_lights_control_packet(
 ) -> bool {
     let flags = shared.runtime_flags();
     if flags.lights_cmd_ack() == app_data.lights_cmd_seq {
-        app_data.lights_override_mask = 0;
-        app_data.lights_override_value = 0;
+        app_data.pending_lights = LedRuntimeOverrides::default();
     }
-    if let [_, _, _, mask, value, ..] = payload
-        && *mask != 0
-    {
+    if let Some(update) = LedRuntimeOverrides::parse(payload) {
         let seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
-        // Only accepted commands can be acknowledged by Main. Preserve any
-        // older pending bits when a newer request cannot enter the queue.
-        if app_data.push_main_cmd(
-            shared,
-            MainCommand::LightsControl {
-                mask: *mask,
-                value: *value,
-                seq,
-            },
-        ) {
-            let bits = *mask & 3;
-            app_data.lights_override_mask |= bits;
-            app_data.lights_override_value =
-                (app_data.lights_override_value & !bits) | (*value & bits);
+        // Only predict updates accepted by Main. A full queue leaves earlier
+        // pending overrides in effect until their acknowledgement arrives.
+        if app_data.push_main_cmd(shared, MainCommand::LightsControl { update, seq }) {
+            app_data.pending_lights.merge(update);
             app_data.lights_cmd_seq = seq;
         }
     }
-    let enabled = if app_data.lights_override_mask & 1 != 0 {
-        app_data.lights_override_value & 1 != 0
-    } else {
-        flags.lights_enabled()
-    };
-    let headlights_enabled = if app_data.lights_override_mask & 2 != 0 {
-        app_data.lights_override_value & 2 != 0
-    } else {
-        flags.headlights_enabled()
-    };
-    reply
-        .write_bytes(&super::state::encode_lights_control_response(
-            enabled,
-            headlights_enabled,
-        ))
-        .is_ok()
+    let status = app_data
+        .pending_lights
+        .resolve(refloat_protocol::LightsStatus {
+            enabled: flags.lights_enabled(),
+            headlights_enabled: flags.headlights_enabled(),
+        });
+    reply.write_bytes(&status.encode_app_data()).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]

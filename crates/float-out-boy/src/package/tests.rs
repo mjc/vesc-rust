@@ -506,6 +506,37 @@ fn runtime_flags_pack_and_unpack_every_field() {
 }
 
 #[test]
+fn lights_control_response_matches_refloat_golden_bytes() {
+    let fw = FirmwareTest::new();
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    main.step().unwrap();
+    let send = |bytes: &[u8]| {
+        pkg.dispatch_app_data(bytes)
+            .unwrap()
+            .as_bytes()
+            .unwrap()
+            .to_vec()
+    };
+    // A short packet or zero low mask byte is a query, even with upper mask bits.
+    assert_eq!(send(&[101, 20, 0, 0, 0, 3]), [101, 20, 3]);
+    assert_eq!(send(&[101, 20, 1, 2, 3, 0, 0]), [101, 20, 3]);
+    assert_eq!(pkg.shared().main_cmd_queue.len(), 0);
+    // Keep partial updates pending until Main consumes them. Unknown bits
+    // and trailing bytes must not change the other light.
+    for (mask, value, expected) in [(3, 0, 0), (1, 1, 1), (2, 2, 3), (1, 0, 2), (128, 0, 2)] {
+        assert_eq!(
+            send(&[101, 20, 1, 2, 3, mask, value | 0xfc, 99]),
+            [101, 20, expected]
+        );
+    }
+    assert_eq!(pkg.shared().main_cmd_queue.len(), 5);
+    main.step().unwrap();
+    assert_eq!(send(&[101, 20]), [101, 20, 2]);
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
 fn lights_reply_tracks_only_commands_accepted_by_main() {
     use crate::protocol::FloatOutBoyAppDataCommand as Cmd;
     for occupied in [15, 16] {

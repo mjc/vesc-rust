@@ -106,11 +106,11 @@ pub(in crate::package) use internal_leds::{
     FloatOutBoyInternalLedOwner, InternalLedStepOutcome, LedFramePhase,
 };
 use konami::FloatOutBoyKonami;
-pub(in crate::package) use lcm::encode_lights_control_response;
 use motor_kinematics::MotorKinematicsTracker;
 pub(in crate::package) use motor_runtime::{
     MotorConfigSnapshot, MotorRuntimeSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
+use refloat_protocol::LightsStatus;
 use remote_control::RemoteControlState;
 pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
 use reverse_stop::ReverseStop;
@@ -138,17 +138,63 @@ pub(super) struct MainSample {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LedRuntimeOverrides {
-    enabled: Option<bool>,
-    headlights_enabled: Option<bool>,
+pub(super) struct LedRuntimeOverrides {
+    mask: u8,
+    value: u8,
 }
 
 impl LedRuntimeOverrides {
+    const ENABLED: u8 = 1;
+    const HEADLIGHTS: u8 = 2;
+    const BOTH: u8 = Self::ENABLED | Self::HEADLIGHTS;
+
+    fn headlights(on: bool) -> Self {
+        Self::new(
+            Self::HEADLIGHTS,
+            vesc_protocol::buffer::flag_if(on, Self::HEADLIGHTS),
+        )
+    }
+
+    // The cutoff accepts trailing bytes and ignores the upper three mask bytes.
+    // Any nonzero low byte requests a refresh, even with only reserved bits set.
+    pub(super) fn parse(payload: &[u8]) -> Option<Self> {
+        match *payload {
+            [_, _, _, mask @ 1..=u8::MAX, value, ..] => Some(Self::new(mask, value)),
+            _ => None,
+        }
+    }
+
+    fn new(mask: u8, value: u8) -> Self {
+        let mask = mask & Self::BOTH;
+        Self {
+            mask,
+            value: value & mask,
+        }
+    }
+
+    fn apply(self, base: u8) -> u8 {
+        (base & !self.mask) | self.value
+    }
+
+    pub(super) fn merge(&mut self, update: Self) {
+        self.value = update.apply(self.value);
+        self.mask |= update.mask;
+    }
+
+    pub(super) fn resolve(self, base: LightsStatus) -> LightsStatus {
+        let bits = self.apply(base.encode());
+        LightsStatus {
+            enabled: bits & Self::ENABLED != 0,
+            headlights_enabled: bits & Self::HEADLIGHTS != 0,
+        }
+    }
+
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(LedRuntimeOverrides {
-            zeroed {},
-            enabled: None,
-            headlights_enabled: None,
+            zeroed {
+                mask: vescpkg_rs::pin_init::zeroed(),
+                value: vescpkg_rs::pin_init::zeroed(),
+            },
         })
     }
 }
@@ -1284,27 +1330,15 @@ impl FloatOutBoyPackageState {
         DataRecorderTrigger::Stop
     }
 
-    fn led_runtime_status(&self) -> crate::leds::FloatOutBoyLedRuntimeStatus {
-        crate::leds::FloatOutBoyLedRuntimeStatus {
-            enabled: self
-                .led_runtime_overrides
-                .enabled
-                .unwrap_or_else(|| self.config.leds_enabled()),
-            headlights_enabled: self
-                .led_runtime_overrides
-                .headlights_enabled
-                .unwrap_or_else(|| self.config.headlights_enabled()),
-        }
+    fn led_runtime_status(&self) -> LightsStatus {
+        self.led_runtime_overrides.resolve(LightsStatus {
+            enabled: self.config.leds_enabled(),
+            headlights_enabled: self.config.headlights_enabled(),
+        })
     }
 
-    fn set_led_runtime_overrides(
-        &mut self,
-        enabled: Option<bool>,
-        headlights_enabled: Option<bool>,
-    ) {
-        self.led_runtime_overrides.enabled = enabled.or(self.led_runtime_overrides.enabled);
-        self.led_runtime_overrides.headlights_enabled =
-            headlights_enabled.or(self.led_runtime_overrides.headlights_enabled);
+    fn set_led_runtime_overrides(&mut self, update: LedRuntimeOverrides) {
+        self.led_runtime_overrides.merge(update);
         config_storage::refresh_led_effects(self);
     }
 
@@ -1405,16 +1439,15 @@ impl FloatOutBoyPackageState {
         if self.config.hardware_led_mode() == crate::leds::FloatOutBoyLedMode::Off {
             return restore_kind;
         }
-        let status = self.led_runtime_status();
-        if !status.headlights_enabled && self.konami.headlights_on.check(footpad, system_time_ticks)
-        {
+        let headlights = self.led_runtime_status().headlights_enabled;
+        let gesture = if headlights {
+            &mut self.konami.headlights_off
+        } else {
+            &mut self.konami.headlights_on
+        };
+        if gesture.check(footpad, system_time_ticks) {
             self.start_internal_led_confirmation(system_time_ticks);
-            self.set_led_runtime_overrides(None, Some(true));
-        }
-        if status.headlights_enabled && self.konami.headlights_off.check(footpad, system_time_ticks)
-        {
-            self.start_internal_led_confirmation(system_time_ticks);
-            self.set_led_runtime_overrides(None, Some(false));
+            self.set_led_runtime_overrides(LedRuntimeOverrides::headlights(!headlights));
         }
         restore_kind
     }

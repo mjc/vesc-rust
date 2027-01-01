@@ -407,15 +407,6 @@ impl Default for FloatOutBoyLedsConfig {
     }
 }
 
-/// Runtime LED enable overrides owned by package state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatOutBoyLedRuntimeStatus {
-    /// Whether LED rendering is enabled.
-    pub enabled: bool,
-    /// Whether headlights are enabled.
-    pub headlights_enabled: bool,
-}
-
 vescpkg_rs::wire_enum! {
 /// Float Out Boy physical LED strip order.
 pub enum FloatOutBoyLedStripOrder {

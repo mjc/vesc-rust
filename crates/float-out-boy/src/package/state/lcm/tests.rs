@@ -610,14 +610,6 @@ fn device_info_empty_and_unterminated_storage_emit_single_nul() {
 }
 
 #[test]
-fn lights_control_response_matches_refloat_golden_bytes() {
-    assert_eq!(encode_lights_control_response(false, false), [101, 20, 0]);
-    assert_eq!(encode_lights_control_response(true, false), [101, 20, 1]);
-    assert_eq!(encode_lights_control_response(false, true), [101, 20, 2]);
-    assert_eq!(encode_lights_control_response(true, true), [101, 20, 3]);
-}
-
-#[test]
 fn poll_rounds_signed_fields_and_appends_opaque_relay_once() {
     let mut state = FloatOutBoyPackageState::new(
         crate::package::test_support::sample_all_data_payloads_with_ride_state(

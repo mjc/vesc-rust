@@ -1052,7 +1052,10 @@ fn headlights_konami_only_toggles_in_ready_state() {
     let mut config = state.serialized_config();
     config[232] = crate::leds::FloatOutBoyLedMode::Internal.id();
     assert!(state.store_serialized_config(&config));
-    state.set_led_runtime_overrides(Some(true), Some(false));
+    state.set_led_runtime_overrides(LedRuntimeOverrides::new(
+        LedRuntimeOverrides::BOTH,
+        LedRuntimeOverrides::ENABLED,
+    ));
 
     let sequence = [
         FloatOutBoyFootpadState::Left,

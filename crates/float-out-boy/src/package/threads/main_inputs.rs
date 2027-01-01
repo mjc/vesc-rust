@@ -138,8 +138,8 @@ fn drain_main_cmd_queue(
             }
             MainCommand::Remote(value) => state.handle_remote_command(now, value),
             MainCommand::AlertsClearFatal => state.clear_fatal_alert(),
-            MainCommand::LightsControl { mask, value, seq } => {
-                state.apply_lights_control_command(mask, value, seq);
+            MainCommand::LightsControl { update, seq } => {
+                state.apply_lights_control_command(update, seq);
             }
         }
     }
