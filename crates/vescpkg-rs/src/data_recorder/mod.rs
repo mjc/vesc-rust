@@ -744,6 +744,7 @@ impl<const HEADER_SIZE: usize, const DATA_RESPONSE_CAPACITY: usize>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataRecorder<S, const RECORD_SIZE: usize> {
     policy_flags: DataRecorderFlags,
+    session: u16,
     state: RecordingState,
     records: DecimatedRecordRing<S, RECORD_SIZE>,
 }
@@ -753,6 +754,7 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
     pub const fn new(storage: S, sample_rate_hz: NonZeroU16) -> Self {
         Self {
             policy_flags: DataRecorderFlags::AUTOSTART.union(DataRecorderFlags::AUTOSTOP),
+            session: 0,
             state: RecordingState::Stopped,
             records: DecimatedRecordRing::new(storage, sample_rate_hz),
         }
@@ -832,6 +834,7 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
     }
 
     /// Start or stop recording when the corresponding automatic policy is enabled.
+    #[inline]
     pub fn trigger(&mut self, engage: bool) {
         if self.policy_flags.contains(DataRecorderFlags::AUTOSTART) && engage {
             self.start();
@@ -840,10 +843,23 @@ impl<S: FixedRecordStorage, const RECORD_SIZE: usize> DataRecorder<S, RECORD_SIZ
         }
     }
 
+    /// Active recording generation and every-N interval for a separate producer.
+    /// The wrapping generation changes on every start, including a restart
+    /// between producer calls. A rate update alone keeps the same generation.
+    #[must_use]
+    pub const fn sampling_schedule(&self) -> Option<(u16, NonZeroU8)> {
+        if self.state.is_recording() {
+            Some((self.session, self.records.decimation()))
+        } else {
+            None
+        }
+    }
+
     /// Clear prior samples and start recording when storage is available.
     pub fn start(&mut self) {
         self.records.reset();
         self.state = if self.has_capability() {
+            self.session = self.session.wrapping_add(1);
             RecordingState::Recording {
                 last_timestamp: SystemInstant::from_ticks(0),
             }
@@ -1318,6 +1334,26 @@ mod tests {
         assert_eq!(recorder.state, RecordingState::Stopped);
         assert!(!recorder.flags().contains(DataRecorderFlags::RECORDING));
         assert!(!recorder.sample([0; 4]));
+    }
+
+    #[test]
+    fn only_a_real_start_changes_the_producer_session() {
+        let mut recorder = DataRecorder::<[u8; 24], 6>::new([0; 24], NonZeroU16::MIN);
+        assert_eq!(recorder.sampling_schedule(), None);
+        recorder.trigger(true);
+        let (first, _) = recorder.sampling_schedule().unwrap();
+        let every = NonZeroU8::MAX;
+        let _ = recorder.apply_request(DataRecorderRequest::Decimation(every));
+        let _ = recorder.apply_request(DataRecorderRequest::AutoStart(false));
+        recorder.trigger(true);
+        assert_eq!(recorder.sampling_schedule(), Some((first, every)));
+        let _ = recorder.apply_request(DataRecorderRequest::Record(true));
+        assert_ne!(recorder.sampling_schedule().unwrap().0, first);
+        recorder.trigger(false);
+        assert_eq!(recorder.sampling_schedule(), None);
+        recorder.session = u16::MAX;
+        recorder.start();
+        assert_eq!(recorder.sampling_schedule(), Some((0, every)));
     }
 
     #[test]
