@@ -19,76 +19,56 @@ fn invalid_led_update_does_not_change_either_output() {
     let expected_hardware = hardware;
     let mut invalid_effects = valid;
     invalid_effects[225] = 255;
-    assert!(!decode_led_update_into(
-        &invalid_effects,
-        &mut effects,
-        Some(&mut hardware)
-    ));
+    assert!(decode_led_update_into(&invalid_effects, &mut effects, Some(&mut hardware)).is_none());
     assert_eq!(effects, expected_effects);
     assert_eq!(hardware, expected_hardware);
     let mut invalid_hardware = valid;
     invalid_hardware[243] = 255;
-    assert!(!decode_led_update_into(
-        &invalid_hardware,
-        &mut effects,
-        Some(&mut hardware)
-    ));
+    assert!(decode_led_update_into(&invalid_hardware, &mut effects, Some(&mut hardware)).is_none());
     assert_eq!(effects, expected_effects);
     assert_eq!(hardware, expected_hardware);
-    assert!(decode_led_update_into(
-        &invalid_hardware,
-        &mut effects,
-        None
-    ));
+    assert!(decode_led_update_into(&invalid_hardware, &mut effects, None).is_some());
     assert_eq!(hardware, expected_hardware);
 }
 
 #[test]
-fn led_blocks_require_their_whole_prefix_and_ignore_following_fields() {
+fn led_update_requires_exactly_the_requested_blocks_before_committing() {
     let wire = FLOAT_OUT_BOY_DEFAULT_CONFIG;
     let (hardware, effects) = FloatOutBoyConfigImage::defaults().led_configs().unwrap();
-    let fx = &wire[super::LED_EFFECTS_WIRE_RANGE.start..];
-    let hw = &wire[super::LED_HARDWARE_WIRE_RANGE.start..];
-    for len in 0..super::LED_EFFECTS_WIRE_RANGE.len() {
-        assert_eq!(super::decode_led_effects(&fx[..len]), None);
-    }
-    for len in 0..super::LED_HARDWARE_WIRE_RANGE.len() {
-        assert_eq!(super::decode_led_hardware(&hw[..len]), None);
-    }
-    assert_eq!(super::decode_led_effects(fx), Some(effects));
-    assert_eq!(super::decode_led_hardware(hw), Some(hardware));
+    let mut old_effects = effects;
+    old_effects.on = !effects.on;
+    let mut old_hardware = hardware;
+    old_hardware.pin = FloatOutBoyLedPin::C9;
+    for len in 0..=wire.len() {
+        let mut actual = old_effects;
+        let mut pins = old_hardware;
+        let full = len >= 247;
+        assert_eq!(
+            decode_led_update_into(&wire[..len], &mut actual, Some(&mut pins)).is_some(),
+            full,
+            "full update at {len}"
+        );
+        assert_eq!(actual, if full { effects } else { old_effects });
+        assert_eq!(pins, if full { hardware } else { old_hardware });
 
-    let mut actual = effects;
-    actual.on = !effects.on;
-    let before = actual;
-    let mut pins = hardware;
-    pins.pin = FloatOutBoyLedPin::C9;
-    let effects_only = &wire[..super::LED_EFFECTS_WIRE_RANGE.end];
-    assert!(!decode_led_update_into(
-        effects_only,
-        &mut actual,
-        Some(&mut pins)
-    ));
-    assert_eq!(actual, before);
-    assert_eq!(pins.pin, FloatOutBoyLedPin::C9);
-    assert!(decode_led_update_into(effects_only, &mut actual, None));
-    assert_eq!(actual, effects);
+        actual = old_effects;
+        let effects_only = len >= 232;
+        assert_eq!(
+            decode_led_update_into(&wire[..len], &mut actual, None).is_some(),
+            effects_only,
+            "effects update at {len}"
+        );
+        assert_eq!(actual, if effects_only { effects } else { old_effects });
+    }
 }
 
 #[test]
-fn led_section_parsers_borrow_only_the_checked_prefix() {
-    let wire = FLOAT_OUT_BOY_DEFAULT_CONFIG;
-    let effects_input = &wire[super::LED_EFFECTS_WIRE_RANGE.start..];
-    let effects = super::LedEffectsSection::parse(effects_input).expect("complete effects block");
-    assert_eq!(effects.bars.as_ptr(), effects_input.as_ptr());
-    assert_eq!(
-        effects.status.as_ptr(),
-        effects_input[super::BARS_END..].as_ptr()
-    );
-    assert_eq!(
-        effects.bars.len() + effects.status.len(),
-        super::LED_EFFECTS_WIRE_RANGE.len()
-    );
+fn native_led_blocks_are_fixed_size_borrows() {
+    let config = super::FloatOutBoyConfig::defaults();
+    let effects: &[u8; 52] = config.led_effects_bytes();
+    let hardware: &[u8; 15] = config.hardware_led_config_bytes();
+    assert_eq!(effects, &FLOAT_OUT_BOY_DEFAULT_CONFIG[180..232]);
+    assert_eq!(hardware, &FLOAT_OUT_BOY_DEFAULT_CONFIG[232..247]);
 }
 
 #[test]

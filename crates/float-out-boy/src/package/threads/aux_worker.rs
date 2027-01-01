@@ -72,12 +72,9 @@ fn decode_led_config_into(
     hardware_out: Option<&mut FloatOutBoyHardwareLedsConfig>,
     effects_out: &mut FloatOutBoyLedsConfig,
 ) -> Option<()> {
-    shared
-        .active_config
-        .read_with(|words| {
-            words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
-        })?
-        .then_some(())?;
+    shared.active_config.read_with(|words| {
+        words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
+    })??;
     let flags = shared.runtime_flags();
     effects_out.on = flags.lights_enabled();
     effects_out.headlights_on = flags.headlights_enabled();
