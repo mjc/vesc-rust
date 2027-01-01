@@ -56,13 +56,11 @@ pub(crate) fn spawn_float_out_boy_threads(
     let firmware = ctx.firmware();
     let telemetry = firmware.telemetry();
     let settings = firmware.settings();
-    let orientation = firmware.imu().orientation();
     let shared = ctx.shared();
     let _ = shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
             state.motor_config = snapshot_motor_config(telemetry, settings);
-            state.initialize_balance_filter(orientation);
             shared.publish_initial(state, &mut tokens.main_seed.tx);
         });
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(

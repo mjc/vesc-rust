@@ -177,7 +177,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn default_test_value() -> Self {
         use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
-            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+            Box::pin_with(Self::init_in_place(Angle::ZERO)).expect("infallible initializer"),
         )
     }
 
@@ -349,11 +349,10 @@ impl FloatOutBoyPackageState {
         self.test_imu = core;
     }
 
-    pub(crate) fn set_balance_filter_for_test(&mut self, balance_filter: BalanceFilter) {
-        self.update_imu_events(|events| {
-            events.filter_init_orientation = balance_filter.orientation();
-            events.filter_init_epoch = events.filter_init_epoch.wrapping_add(1);
-        });
+    pub(crate) fn set_balance_filter_for_test(
+        &mut self,
+        balance_filter: crate::balance::BalanceFilter,
+    ) {
         self.all_data_payloads.balance_pitch = balance_filter.pitch();
         self.test_imu.balance_filter = balance_filter;
     }

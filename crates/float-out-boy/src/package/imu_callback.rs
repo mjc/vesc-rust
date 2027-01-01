@@ -18,9 +18,9 @@ use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState
 use core::num::NonZeroU32;
 use vescpkg_rs::{
     Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
-    Frequency, HighResInstant, ImuOrientation, ImuReadSample, MahonyPitchGain, MahonyRollGain,
-    MotorCurrent, MotorCurrentLimit, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, Speed,
-    SystemInstant, VescSeconds, WireByte, WriterPerm,
+    Frequency, HighResInstant, ImuReadSample, MahonyPitchGain, MahonyRollGain, MotorCurrent,
+    MotorCurrentLimit, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, Speed, SystemInstant,
+    VescSeconds, WireByte, WriterPerm,
 };
 
 /// Distinct causality domain for Main-published IMU configuration snapshots.
@@ -247,12 +247,10 @@ impl Default for MainToImuConfigPayload {
     }
 }
 
-/// Epoch, tone, and orientation events payload compared across Main ticks.
+/// Main requests retained until the IMU observes their epochs.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuEventsPayload {
     pub(in crate::package) balance_reset_epoch: u32,
-    pub(in crate::package) filter_init_epoch: u32,
-    pub(in crate::package) filter_init_orientation: ImuOrientation,
     pub(in crate::package) tone_seq: u32,
     pub(in crate::package) tone_cmd: ImuToneCommand,
     pub(in crate::package) imu_rate_epoch: u32,
@@ -268,8 +266,6 @@ impl Default for MainToImuEventsPayload {
     fn default() -> Self {
         Self {
             balance_reset_epoch: 0,
-            filter_init_epoch: 0,
-            filter_init_orientation: BalanceFilter::default().orientation(),
             tone_seq: 0,
             tone_cmd: ImuToneCommand::default(),
             imu_rate_epoch: 0,
@@ -289,12 +285,10 @@ impl MainToImuEventsPayload {
         vescpkg_rs::init_zeroed_in_place!(MainToImuEventsPayload {
             zeroed {
                 balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
-                filter_init_epoch: vescpkg_rs::pin_init::zeroed(),
                 tone_seq: vescpkg_rs::pin_init::zeroed(),
                 imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
                 imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
             },
-            filter_init_orientation: BalanceFilter::default().orientation(),
             tone_cmd: ImuToneCommand::ZERO,
             imu_rate_update: ImuRateUpdate::Recalibrate,
             configured_imu_rate: SampleRate::from_hertz(0.0),
@@ -355,7 +349,6 @@ pub(in crate::package) struct ImuCore {
     pub(in crate::package) move_integral: MotorTorque,
     last_control: ActiveControl,
     last_balance_reset_epoch: u32,
-    last_filter_init_epoch: u32,
     last_tone_seq: u32,
     last_imu_rate_epoch: u32,
     last_imu_check_epoch: u32,
@@ -363,14 +356,12 @@ pub(in crate::package) struct ImuCore {
 }
 
 impl ImuCore {
-    pub(in crate::package) fn default_in_place()
-    -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+    fn init_in_place(filter: BalanceFilter) -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         let default_rate = SampleRate::from_hertz(620.0);
         vescpkg_rs::init_zeroed_in_place!(ImuCore {
             zeroed {
                 move_integral: vescpkg_rs::pin_init::zeroed(),
                 last_balance_reset_epoch: vescpkg_rs::pin_init::zeroed(),
-                last_filter_init_epoch: vescpkg_rs::pin_init::zeroed(),
                 last_tone_seq: vescpkg_rs::pin_init::zeroed(),
                 last_imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
                 last_imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
@@ -382,7 +373,7 @@ impl ImuCore {
                 }),
             },
             next_sample_seq: NonZeroU32::MIN,
-            balance_filter: BalanceFilter::default(),
+            balance_filter: filter,
             balance: LoopState::default(),
             motor_control: MotorControl::default(),
             latency_tracker: LatencyTracker::new(),
@@ -403,14 +394,6 @@ impl ImuCore {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn apply_events(&mut self, events: &MainToImuEventsPayload) {
-        if events.filter_init_epoch != self.last_filter_init_epoch {
-            self.last_filter_init_epoch = events.filter_init_epoch;
-            self.balance_filter
-                .reset_orientation(events.filter_init_orientation);
-            self.balance_filter_accel_smoothing =
-                balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
-        }
-
         if events.imu_rate_epoch != self.last_imu_rate_epoch {
             self.last_imu_rate_epoch = events.imu_rate_epoch;
             let start = imu_start_frequency(events.configured_imu_rate);
@@ -597,10 +580,11 @@ pub struct FloatOutBoyImuRead {
 impl FloatOutBoyImuRead {
     pub(in crate::package) fn init_in_place(
         perms: ImuChannelPerms,
+        filter: BalanceFilter,
     ) -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyImuRead {
             zeroed {
-                core: ImuCore::default_in_place(),
+                core: ImuCore::init_in_place(filter),
             },
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,

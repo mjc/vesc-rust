@@ -26,7 +26,8 @@ impl ImuCore {
     pub(in crate::package) fn new() -> Self {
         use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
-            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+            Box::pin_with(Self::init_in_place(BalanceFilter::default()))
+                .expect("infallible initializer"),
         )
     }
 
@@ -160,7 +161,8 @@ fn imu_read_handler_updates_float_out_boy_balance_filter() {
             MotorCurrent::new(Current::ZERO)
         ));
     });
-    state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
+    telemetry
+        .set_imu_orientation(balance_filter_with_pitch(Angle::from_degrees(5.0)).orientation());
     state.refresh_motor_config_runtime_state(telemetry.telemetry(), telemetry.settings());
 
     assert!(run_in_package(&telemetry, &mut state, |package| {
@@ -216,7 +218,7 @@ fn delayed_callback(start: u32, end: u32, ticks: u32) -> (FirmwareTest, FloatOut
             IntegralCurrentGain::new(0.0)
         ));
     });
-    state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
+    firmware.set_imu_orientation(balance_filter_with_pitch(Angle::from_degrees(5.0)).orientation());
     state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
@@ -306,7 +308,6 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let baseline_seq = imu.last_control_seq;
     let next_events_payload = MainToImuEventsPayload {
         balance_reset_epoch: 42,
-        filter_init_epoch: 17,
         ..MainToImuEventsPayload::default()
     };
     let next_events_ver = shared
@@ -370,7 +371,6 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         34.5
     );
     assert_eq!(imu.core.last_balance_reset_epoch, 42);
-    assert_eq!(imu.core.last_filter_init_epoch, 17);
     assert_eq!(
         imu.core.balance_filter.configured_gains().0,
         next_cfg_payload.mahony_kp
@@ -405,7 +405,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
 }
 
 #[test]
-fn event_only_reset_preserves_gains_and_integrator() {
+fn event_only_rate_change_preserves_gains_and_integrator() {
     let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     let (shared, imu_perms, _, mut tokens) =
         crate::package::FloatOutBoyShared::from_state_with_perms_for_test(state);
@@ -414,7 +414,8 @@ fn event_only_reset_preserves_gains_and_integrator() {
     imu.core.move_integral = MotorTorque::from_newton_meters(3.0);
     let gains = imu.core.balance_filter.configured_gains();
     let mut events = shared.main_to_imu_events.try_read().unwrap();
-    events.filter_init_epoch = 18;
+    events.imu_rate_epoch = 18;
+    events.configured_imu_rate = SampleRate::from_hertz(250.0);
     let events_ver = shared
         .main_to_imu_events
         .write_ref_version(&mut tokens.main_seed.tx.events_tx, &events);
@@ -426,7 +427,11 @@ fn event_only_reset_preserves_gains_and_integrator() {
         },
     );
     assert!(imu.refresh_control(&shared));
-    assert_eq!(imu.core.last_filter_init_epoch, 18);
+    assert_eq!(imu.core.last_imu_rate_epoch, 18);
+    assert_eq!(
+        imu.core.imu_frequency.frequency(),
+        events.configured_imu_rate
+    );
     assert_eq!(imu.core.balance_filter.configured_gains(), gains);
     assert_eq!(imu.core.move_integral, MotorTorque::from_newton_meters(3.0));
 }
@@ -482,7 +487,6 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     assert_eq!(initial.events.balance_reset_epoch, 0);
 
     // Simulate a reset epoch bump (like engage / startup->ready).
-    state.initialize_balance_filter(crate::balance::BalanceFilter::default().orientation());
     state.refresh_idle_epoch(SystemInstant::from_ticks(10));
     let mut frame = ImuToMainTelemetry {
         balance_current: MotorCurrent::new(Current::from_amps(12.5)),

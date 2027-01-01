@@ -145,17 +145,27 @@ fn startup_ready_beep_count_truncates_and_caps_voltage_deficit_like_float_out_bo
 
 #[test]
 fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init() {
-    let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.initialize_balance_filter(ImuOrientation::from_quaternion(
-        ImuQuaternion::from_components(
-            ImuQuaternionW::new(0.995_004_2),
-            ImuQuaternionX::new(0.0),
-            ImuQuaternionY::new(0.099_833_42),
-            ImuQuaternionZ::new(0.0),
-        ),
-    ));
+    use crate::package::test_support::{FloatOutBoyPackageTestExt, stationary_imu_sample};
+    let firmware = FirmwareTest::new();
+    firmware.set_imu_ready(true);
+    let pitch = Angle::from_radians(0.2);
+    firmware.set_imu_orientation(balance_filter_with_pitch(pitch).orientation());
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let initial = package.with_state(|state| state.all_data_payloads().balance_pitch());
+    assert!((initial.as_radians() - 0.2).abs() < 1.0e-5);
 
-    assert!((state.test_imu.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
+    // The callback should start from the same seed even if firmware moved since startup.
+    firmware.set_imu_orientation(crate::balance::BalanceFilter::default().orientation());
+    assert!(package.dispatch_imu_read(stationary_imu_sample(pitch)));
+    let measured = package
+        .shared()
+        .imu_to_main
+        .try_read()
+        .unwrap()
+        .balance_pitch;
+    assert!((measured.as_radians() - 0.2).abs() < 1.0e-4, "{measured:?}");
 }
 
 #[test]

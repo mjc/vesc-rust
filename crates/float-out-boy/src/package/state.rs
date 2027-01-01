@@ -1,4 +1,4 @@
-use crate::balance::{BalanceFilter, LoopState};
+use crate::balance::LoopState;
 use crate::beeper::{FloatOutBoyBeeper, FloatOutBoyBeeperAlert, FloatOutBoyBeeperLevel};
 #[cfg(test)]
 use crate::config::FloatOutBoyConfigImage;
@@ -432,12 +432,11 @@ impl RideData {
         (motor_saturation, battery_saturation)
     }
 
-    fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+    fn init_in_place(balance_pitch: Angle) -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(RideData {
             zeroed {
                 balance_current: vescpkg_rs::pin_init::zeroed(),
                 booster_torque: vescpkg_rs::pin_init::zeroed(),
-                balance_pitch: vescpkg_rs::pin_init::zeroed(),
                 roll: vescpkg_rs::pin_init::zeroed(),
                 pitch: vescpkg_rs::pin_init::zeroed(),
                 motor_battery_voltage: vescpkg_rs::pin_init::zeroed(),
@@ -447,6 +446,7 @@ impl RideData {
                 charging_current: vescpkg_rs::pin_init::zeroed(),
                 charging_voltage: vescpkg_rs::pin_init::zeroed(),
             },
+            balance_pitch: balance_pitch,
             ride_state: FloatOutBoyRideState::default(),
             beep_reason: FloatOutBoyBeepReason::default(),
             footpad: FloatOutBoyFootpadSample::default(),
@@ -773,12 +773,14 @@ impl FloatOutBoyPackageState {
         self.active_config_dirty = true;
     }
 
-    pub(crate) fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
+    pub(crate) fn init_in_place(
+        pitch: Angle,
+    ) -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         macro_rules! build_init {
             ($($extra:ident : $extra_init:expr),* $(,)?) => {
                 vescpkg_rs::init_zeroed_in_place!(FloatOutBoyPackageState {
                     zeroed {
-                        all_data_payloads: RideData::default_in_place(),
+                        all_data_payloads: RideData::init_in_place(pitch),
                         lights_cmd_ack: vescpkg_rs::pin_init::zeroed(),
                         traction_control: vescpkg_rs::pin_init::zeroed(),
                         last_imu_sample_seq: vescpkg_rs::pin_init::zeroed(),
@@ -1259,31 +1261,6 @@ impl FloatOutBoyPackageState {
             self.alerts_dirty = true;
         }
         recorder_trigger
-    }
-
-    pub(crate) fn initialize_balance_filter(&mut self, orientation: vescpkg_rs::ImuOrientation) {
-        // C map: `data_init` initializes the Float Out Boy filter from VESC's live
-        // quaternion through `balance_filter_init` before thread startup at
-        // `third_party/float-out-boy/src/main.c:1168-1171` and
-        // `third_party/float-out-boy/src/balance_filter.c:53-61`.
-        self.update_imu_events(|events| {
-            events.filter_init_orientation = orientation;
-            events.filter_init_epoch = events.filter_init_epoch.wrapping_add(1);
-        });
-        let filter_instance = BalanceFilter::from_orientation(orientation);
-        self.all_data_payloads.balance_pitch = filter_instance.pitch();
-        #[cfg(test)]
-        {
-            self.test_imu.balance_filter = filter_instance;
-            let filter = self.config.filter();
-            self.test_imu
-                .balance_filter
-                .configure(filter.mahony_kp(), filter.mahony_kp_roll());
-            self.test_imu.balance_filter_accel_smoothing =
-                frequency_tracker::balance_filter_accel_smoothing(
-                    self.test_imu.imu_frequency.filter_frequency(),
-                );
-        }
     }
 
     pub(super) fn refresh_running_epochs(&mut self, now: SystemInstant) {

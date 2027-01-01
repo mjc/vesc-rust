@@ -2,7 +2,7 @@ use vescpkg_rs::pin_init::PtrPinWith;
 
 #[test]
 fn in_place_default_matches_movable_default() {
-    let state = Box::pin_with(super::FloatOutBoyPackageState::default_in_place())
+    let state = Box::pin_with(super::FloatOutBoyPackageState::init_in_place(vescpkg_rs::Angle::ZERO))
         .expect("infallible initializer");
 
     assert_eq!(

@@ -172,7 +172,9 @@ impl FloatOutBoyShared {
     /// Initialize shared package state directly in heap payload storage without
     /// staging `FloatOutBoyPackageState` or all channels simultaneously on the
     /// startup call stack, returning the zero-sized channel capability bundles.
-    pub(in crate::package) fn init_in_place() -> (
+    pub(in crate::package) fn init_in_place(
+        pitch: vescpkg_rs::Angle,
+    ) -> (
         impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self>,
         FloatOutBoyStartTokens,
         imu_callback::ImuChannelPerms,
@@ -194,7 +196,7 @@ impl FloatOutBoyShared {
         let (main_cmd_queue, main_cmd_tx, _) = vescpkg_rs::SpscQueue::init_in_place();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::init_in_place();
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::init_in_place_zeroed(
-            FloatOutBoyPackageState::default_in_place(),
+            FloatOutBoyPackageState::init_in_place(pitch),
         );
         let (aux_leds, leds_perm) = vescpkg_rs::OwnerCell::init_in_place_zeroed(
             FloatOutBoyInternalLedOwner::default_in_place(),
