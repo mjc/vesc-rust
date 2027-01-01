@@ -6,7 +6,7 @@
 mod replies;
 
 use super::FloatOutBoyShared;
-use super::state::lcm::{EnabledLcm, LcmSyncSnapshot};
+use super::state::lcm::{EnabledLcm, LcmUpdate};
 use super::state::{AppDataChannelPerms, LedRuntimeOverrides, lcm};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
@@ -127,7 +127,7 @@ impl FloatOutBoyAppData {
 
     #[inline]
     fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> Option<EnabledLcm<'_>> {
-        let sync = shared.lcm_sync.swap(LcmSyncSnapshot::default());
+        let sync = shared.lcm_sync.swap(LcmUpdate::Unchanged);
         self.lcm.sync(sync)
     }
 

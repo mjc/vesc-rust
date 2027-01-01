@@ -169,7 +169,7 @@ pub struct FloatOutBoyShared {
     pub(in crate::package) recorder_queue:
         vescpkg_rs::SpscQueue<RecorderSampleFrame, 16, RecorderProdTag, RecorderConsTag>,
     pub(in crate::package) runtime_flags: vescpkg_rs::AtomicPacked<RuntimeFlagsSnapshot>,
-    pub(in crate::package) lcm_sync: vescpkg_rs::AtomicPacked<lcm::LcmSyncSnapshot>,
+    pub(in crate::package) lcm_sync: vescpkg_rs::AtomicPacked<lcm::LcmUpdate>,
     pub(in crate::package) recorder_status: vescpkg_rs::AtomicPacked<data_recorder::RecorderStatus>,
     pub(in crate::package) recorder_capture_active: core::sync::atomic::AtomicBool,
     pub(in crate::package) recorder_reset_phase: core::sync::atomic::AtomicBool,
@@ -325,8 +325,8 @@ impl FloatOutBoyShared {
     }
 
     fn publish_pending_lcm(&self, state: &mut FloatOutBoyPackageState) {
-        if let Some(update) = state.pending_lcm.take() {
-            self.lcm_sync.store(update);
+        if state.pending_lcm != lcm::LcmUpdate::Unchanged {
+            self.lcm_sync.store(core::mem::take(&mut state.pending_lcm));
         }
     }
 

@@ -64,12 +64,11 @@ impl FloatOutBoyShared {
         let (main_cmd_queue, main_cmd_tx, main_cmd_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::new_parts();
         let runtime_flags = vescpkg_rs::AtomicPacked::new(state.runtime_flags_snapshot());
-        let lcm_sync = vescpkg_rs::AtomicPacked::new(
-            state
-                .pending_lcm
-                .take()
-                .unwrap_or_else(|| state.lcm_sync_snapshot()),
-        );
+        let lcm_sync =
+            vescpkg_rs::AtomicPacked::new(match core::mem::take(&mut state.pending_lcm) {
+                super::lcm::LcmUpdate::Unchanged => state.lcm_update(),
+                update => update,
+            });
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::new_pair(state);
         let (aux_leds, leds_perm) =
             vescpkg_rs::OwnerCell::new_pair(FloatOutBoyInternalLedOwner::default());

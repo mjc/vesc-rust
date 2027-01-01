@@ -349,14 +349,14 @@ pub(super) fn refresh_disabled_state(state: &mut FloatOutBoyPackageState) {
 }
 
 pub(super) fn refresh_leds(state: &mut FloatOutBoyPackageState) {
-    state.pending_lcm = Some(state.lcm_sync_snapshot());
+    state.pending_lcm = state.lcm_update();
     state.request_internal_led_refresh();
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn refresh_led_effects(state: &mut FloatOutBoyPackageState) {
     let mode = state.config.hardware_led_mode();
-    state.pending_lcm = Some(state.lcm_sync_snapshot());
+    state.pending_lcm = state.lcm_update();
     if mode.uses_internal_leds() {
         state.mark_internal_led_effects_dirty();
     }
@@ -683,7 +683,7 @@ impl FloatOutBoyPackageState {
         self.initialize_shared_time_epochs(now);
         self.reconfigure_active_config();
         apply_beeper_and_disabled(self);
-        self.pending_lcm = Some(self.lcm_sync_snapshot());
+        self.pending_lcm = self.lcm_update();
     }
 
     pub(in crate::package) fn finish_startup_configure(&mut self) {

@@ -14,7 +14,7 @@ use vescpkg_rs::{NoSlowIo, SignedRatio, SystemInstant};
 impl super::FloatOutBoyAppData {
     pub(in crate::package) fn from_perms_for_test(perms: super::AppDataChannelPerms) -> Self {
         Self {
-            lcm: super::lcm::LcmState::new(),
+            lcm: super::lcm::LcmState::default(),
             main_cmd_tx: perms.main_cmd_tx,
             pending_lights: super::LedRuntimeOverrides::default(),
             lights_cmd_seq: 0,

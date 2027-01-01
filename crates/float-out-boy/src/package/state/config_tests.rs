@@ -854,7 +854,10 @@ fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
     seeded.config = FloatOutBoyConfig::from_image(&image);
     seeded.finalize_startup_config();
     firmware.with_effects(|io| seeded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
-    assert!(seeded.pending_lcm.unwrap().external_leds_enabled);
+    assert!(matches!(
+        seeded.pending_lcm,
+        super::lcm::LcmUpdate::Enabled(_)
+    ));
     let bytes = seeded.serialized_config();
     let mut persisted = [0; FLOAT_OUT_BOY_EEPROM_LEN];
     persisted[..bytes.len()].copy_from_slice(&bytes);
@@ -863,7 +866,10 @@ fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
         .unwrap();
     let mut loaded = FloatOutBoyPackageState::new(RideData::default());
     firmware.with_effects(|io| loaded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
-    assert!(loaded.pending_lcm.unwrap().external_leds_enabled);
+    assert!(matches!(
+        loaded.pending_lcm,
+        super::lcm::LcmUpdate::Enabled(_)
+    ));
 }
 
 #[test]
