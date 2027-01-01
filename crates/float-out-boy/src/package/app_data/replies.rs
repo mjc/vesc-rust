@@ -15,8 +15,8 @@ use crate::protocol::{
 };
 use core::mem::MaybeUninit;
 use vescpkg_rs::{
-    AppDataReply, AppDataReplyError, BatteryVoltage, Firmware, FirmwareFault,
-    FirmwareMotorTelemetry, SignedRatio, SystemInstant,
+    AppDataReply, AppDataReplyError, Firmware, FirmwareFault, FirmwareMotorTelemetry, SignedRatio,
+    SystemInstant,
 };
 
 struct MergedSnapshot<'a> {
@@ -53,7 +53,6 @@ impl ReplyScratch {
 fn realtime_live_values(
     ride: &RideTelemetryDetails,
     imu: &ImuToMainTelemetry,
-    temperatures: crate::protocol::FloatOutBoyRealtimeMotorTemperatures,
 ) -> FloatOutBoyRealtimeLiveValues {
     FloatOutBoyRealtimeLiveValues::new(
         imu.imu_elapsed,
@@ -63,19 +62,6 @@ fn realtime_live_values(
         ride.atr_accel_diff,
         ride.atr_speed_boost,
         ride.atr_transition_boost,
-        temperatures,
-    )
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
-fn sample_fixed_telemetry(
-    payloads: &mut RideData,
-    telemetry: FirmwareMotorTelemetry,
-) -> crate::protocol::FloatOutBoyRealtimeMotorTemperatures {
-    payloads.set_motor_battery_voltage(BatteryVoltage::new(telemetry.input_voltage().voltage()));
-    crate::protocol::FloatOutBoyRealtimeMotorTemperatures::new(
-        telemetry.mosfet_temperature(),
-        telemetry.motor_temperature(),
     )
 }
 
@@ -185,12 +171,13 @@ pub(in crate::package) fn realtime_data(
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
     let tail = FloatOutBoyRealtimeTail::new(details.active_alert_mask, details.firmware_fault_code);
-    let temperatures = sample_fixed_telemetry(data, telemetry);
-    let live = realtime_live_values(details, imu, temperatures);
+    let live = realtime_live_values(details, imu);
     reply
         .write_with_scratch(|buf| {
-            encode_float_out_boy_realtime_data_response_into(data, header, tail, &live, buf)
-                .map_err(|_| AppDataReplyError::PayloadTooLarge)
+            encode_float_out_boy_realtime_data_response_into(
+                data, header, tail, &live, telemetry, buf,
+            )
+            .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .ok()
 }
@@ -229,7 +216,7 @@ pub(in crate::package) fn realtime_selected(
     let MergedSnapshot { data, details, imu } = scratch.read(shared)?;
     let header =
         realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
-    let live = selected_live_values(imu.imu_frequency, details.remote_input);
+    let live = realtime_live_values(details, imu);
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_selected_response_into(
@@ -238,15 +225,6 @@ pub(in crate::package) fn realtime_selected(
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .ok()
-}
-
-fn selected_live_values(
-    frequency: vescpkg_rs::SampleRate,
-    remote: SignedRatio,
-) -> FloatOutBoyRealtimeLiveValues {
-    FloatOutBoyRealtimeLiveValues::default()
-        .with_control_frequency(frequency)
-        .with_remote_input(remote)
 }
 
 #[cfg(test)]

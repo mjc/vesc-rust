@@ -18,10 +18,7 @@ pub const FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY: usize = 188;
 // Read firmware-backed values only when their bit is selected.
 enum SelectedValue {
     Realtime(FloatOutBoyRealtimeDataItem),
-    Voltage,
     BatterySoc,
-    MosfetTemp,
-    MotorTemp,
     Odometer,
     Distance,
     ChargeVoltage,
@@ -35,7 +32,7 @@ enum SelectedValue {
 
 const MASK1_VALUES: [SelectedValue; 25] = {
     use FloatOutBoyRealtimeDataItem as Item;
-    use SelectedValue::{BatterySoc, MosfetTemp, MotorTemp, Realtime, Voltage};
+    use SelectedValue::{BatterySoc, Realtime};
     [
         Realtime(Item::MotorSpeed),
         Realtime(Item::MotorErpm),
@@ -43,11 +40,11 @@ const MASK1_VALUES: [SelectedValue; 25] = {
         Realtime(Item::MotorDirectionalCurrent),
         Realtime(Item::MotorFilteredCurrent),
         Realtime(Item::MotorDutyCycle),
-        Voltage,
+        Realtime(Item::MotorBatteryVoltage),
         Realtime(Item::MotorBatteryCurrent),
         BatterySoc,
-        MosfetTemp,
-        MotorTemp,
+        Realtime(Item::MotorMosfetTemperature),
+        Realtime(Item::MotorTemperature),
         Realtime(Item::ImuPitch),
         Realtime(Item::ImuBalancePitch),
         Realtime(Item::ImuRoll),
@@ -128,16 +125,7 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
     let second = selected_values(request.mask2().bits(), &MASK2_VALUES);
     for field in first.chain(second) {
         let value = match field {
-            SelectedValue::Realtime(item) => realtime_value(payloads, *item, live),
-            SelectedValue::Voltage => telemetry.input_voltage().voltage().as_volts(),
-            SelectedValue::MosfetTemp => telemetry
-                .mosfet_temperature()
-                .temperature()
-                .as_degrees_celsius(),
-            SelectedValue::MotorTemp => telemetry
-                .motor_temperature()
-                .temperature()
-                .as_degrees_celsius(),
+            SelectedValue::Realtime(item) => realtime_value(payloads, *item, live, telemetry),
             SelectedValue::BatterySoc => telemetry.battery_level().as_fraction(),
             SelectedValue::Odometer => {
                 writer.write_u32(super::truncating_u64_to_u32(

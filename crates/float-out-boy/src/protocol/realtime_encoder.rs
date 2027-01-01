@@ -88,6 +88,7 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_into(
     header: FloatOutBoyRealtimeDataHeader,
     tail: FloatOutBoyRealtimeTail,
     live: &FloatOutBoyRealtimeLiveValues,
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
     const PREFIX: usize = 12;
@@ -124,7 +125,7 @@ pub(crate) fn encode_float_out_boy_realtime_data_response_into(
     };
     let suffix = rest.first_chunk_mut::<TAIL>().ok_or(error)?;
     for (dst, &item) in fields.as_chunks_mut::<2>().0.iter_mut().zip(INTERNAL_ITEMS) {
-        *dst = wire_float16(realtime_value(payloads, item, live));
+        *dst = wire_float16(realtime_value(payloads, item, live, telemetry));
     }
     suffix[..4].copy_from_slice(&tail.active_alert_mask().to_be_bytes());
     suffix[4..8].fill(0);

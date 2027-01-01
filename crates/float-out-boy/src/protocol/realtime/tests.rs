@@ -29,7 +29,6 @@ fn live_values(
         0.0,
         0.0,
         transition_boost,
-        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
     )
 }
 
@@ -74,9 +73,16 @@ fn encode_realtime_data_with_runtime(
     live: FloatOutBoyRealtimeLiveValues,
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; REALTIME_DATA_CAPACITY];
-    let len =
-        encode_float_out_boy_realtime_data_response_into(payloads, header, tail, &live, &mut buf)
-            .expect("realtime data fits");
+    let firmware = ReplyTelemetry::default().firmware(payloads);
+    let len = encode_float_out_boy_realtime_data_response_into(
+        payloads,
+        header,
+        tail,
+        &live,
+        firmware.telemetry(),
+        &mut buf,
+    )
+    .expect("realtime data fits");
     buf[..len].to_vec()
 }
 
@@ -99,7 +105,6 @@ fn selected_header(payloads: &RideData) -> FloatOutBoyRealtimeDataHeader {
 
 fn selected_live_values() -> FloatOutBoyRealtimeLiveValues {
     live_values(SignedRatio::from_ratio_const(0.5), 0.004, 250.0, 1.0)
-        .with_temperatures(crate::package::test_support::sample_reply_telemetry().temperatures())
 }
 
 fn encode_float_out_boy_get_realtime_data_response(payloads: &RideData) -> [u8; 72] {
@@ -177,6 +182,7 @@ fn booster_telemetry_reports_newton_meters_separately_from_motor_current() {
             &payloads,
             FloatOutBoyRealtimeDataItem::BoosterTorque,
             &live_values(remote, 0.002, 500.0, 1.0),
+            ReplyTelemetry::default().firmware(&payloads).telemetry(),
         ),
         4.0,
     );
@@ -191,6 +197,8 @@ fn internal_realtime_reserves_each_packet_before_writing() {
         FloatOutBoyRunState::{Running, Startup},
     };
     let live = selected_live_values();
+    let firmware = crate::package::test_support::sample_reply_telemetry()
+        .firmware(&sample_all_data_payloads());
     let tail = FloatOutBoyRealtimeTail::new(0x1234_5678, FirmwareFaultWireCode::from_wire_code(3));
     for (run, charge, mask, len) in [
         (Startup, NotCharging, 4, 59),
@@ -209,6 +217,7 @@ fn internal_realtime_reserves_each_packet_before_writing() {
                 header,
                 tail,
                 &live,
+                firmware.telemetry(),
                 &mut buf[..capacity],
             );
             assert_eq!(result, Err(vesc_protocol::CursorError::new(capacity, len)));
@@ -220,6 +229,7 @@ fn internal_realtime_reserves_each_packet_before_writing() {
                 header,
                 tail,
                 &live,
+                firmware.telemetry(),
                 &mut buf[..len]
             ),
             Ok(len)
@@ -227,11 +237,11 @@ fn internal_realtime_reserves_each_packet_before_writing() {
         assert_eq!(buf[2], mask);
         let mut values = Vec::new();
         for item in super::FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
-            values.push(realtime_value(&ride, item, &live));
+            values.push(realtime_value(&ride, item, &live, firmware.telemetry()));
         }
         if run == Running {
             for item in super::FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
-                values.push(realtime_value(&ride, item, &live));
+                values.push(realtime_value(&ride, item, &live, firmware.telemetry()));
             }
         }
         if charge == Charging {
@@ -286,6 +296,7 @@ fn realtime_encoders_use_live_remote_input_like_float_out_boy() {
             &payloads,
             FloatOutBoyRealtimeDataItem::RemoteInput,
             &live_values(input, 0.002, 500.0, 1.0),
+            ReplyTelemetry::default().firmware(&payloads).telemetry(),
         ),
         0.5,
     );
@@ -495,7 +506,12 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
         );
 
         assert_eq!(bytes.len(), 19, "mask1 bit {bit}");
-        assert_f32_auto_be(&bytes, 15, realtime_value(&payloads, item, &live));
+        let firmware = crate::package::test_support::sample_reply_telemetry().firmware(&payloads);
+        assert_f32_auto_be(
+            &bytes,
+            15,
+            realtime_value(&payloads, item, &live, firmware.telemetry()),
+        );
     }
 }
 
@@ -620,7 +636,8 @@ fn assert_decoded_mask1_all(
     float_tolerance: f32,
 ) {
     use FloatOutBoyRealtimeDataItem as Item;
-    let val = |item| realtime_value(payloads, item, &live);
+    let firmware = telemetry.firmware(payloads);
+    let val = |item| realtime_value(payloads, item, &live, firmware.telemetry());
     let expected_m1 = [
         val(Item::MotorSpeed),
         val(Item::MotorErpm),
@@ -970,11 +987,10 @@ mod proptests {
         FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadSample,
         FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeDataHeader,
         FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
-        FloatOutBoyRealtimeMotorTemperatures, FloatOutBoyRealtimePrecision,
-        FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRealtimeSelectedRequest,
-        FloatOutBoyRealtimeTail, FloatOutBoyRideState, FloatOutBoyRunState,
-        FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
-        encode_float_out_boy_get_realtime_data_response_into,
+        FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeRuntimeSetpoints,
+        FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, FloatOutBoyRideState,
+        FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
+        FloatOutBoyWheelSlipState, encode_float_out_boy_get_realtime_data_response_into,
         encode_float_out_boy_realtime_data_response_into,
         encode_float_out_boy_realtime_selected_response_into,
     };
@@ -1095,10 +1111,6 @@ mod proptests {
                         DirectionalMotorCurrent::new(Current::from_amps(f[10])),
                         BatteryCurrent::new(Current::from_amps(f[11])),
                     );
-                    let temps = FloatOutBoyRealtimeMotorTemperatures::new(
-                        MosfetTemperature::new(Temperature::from_degrees_celsius(f[12])),
-                        MotorTemperature::new(Temperature::from_degrees_celsius(f[13])),
-                    );
                     let beep = FloatOutBoyBeepReason::try_from(beep_id)
                         .unwrap_or(FloatOutBoyBeepReason::None);
                     (
@@ -1123,7 +1135,8 @@ mod proptests {
                         crate::package::test_support::ReplyTelemetry::new(
                             has_opt_curr.then(|| MotorCurrent::new(Current::from_amps(f[23]))),
                             TripDistance::new(Distance::from_meters(f[24])),
-                            temps,
+                            MosfetTemperature::new(Temperature::from_degrees_celsius(f[12])),
+                            MotorTemperature::new(Temperature::from_degrees_celsius(f[13])),
                             OdometerMeters::from_meters(odometer),
                             AmpHoursDischarged::new(Charge::from_amp_hours(f[26])),
                             AmpHoursCharged::new(Charge::from_amp_hours(f[27])),
@@ -1146,7 +1159,6 @@ mod proptests {
                 f[4],
                 f[5],
                 f[6],
-                crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
             )
         })
     }
@@ -1160,7 +1172,7 @@ mod proptests {
 
         #[test]
         fn realtime_and_legacy_encoders_never_panic_and_match_exact_lengths(
-            (payloads, _sampled) in arb_all_data_payloads(),
+            (payloads, sampled) in arb_all_data_payloads(),
             live_values in arb_live_values(),
             ticks in any::<u32>(),
             alert_mask in any::<u32>(),
@@ -1211,12 +1223,14 @@ mod proptests {
                 FirmwareFaultWireCode::from_wire_code(fault_code),
             );
 
+            let firmware = sampled.firmware(&payloads);
             let mut response_buf = [0_u8; REALTIME_DATA_CAPACITY];
             let response_len = encode_float_out_boy_realtime_data_response_into(
                 &payloads,
                 header,
                 tail,
                 &live_values,
+                firmware.telemetry(),
                 &mut response_buf,
             )
             .expect("command-31 realtime fits");

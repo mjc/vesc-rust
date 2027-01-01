@@ -590,10 +590,6 @@ impl RideData {
         self.footpad = footpad;
     }
 
-    pub(in crate::package) fn set_motor_battery_voltage(&mut self, voltage: BatteryVoltage) {
-        self.motor_battery_voltage = voltage;
-    }
-
     /// Update the duty cycle in place.
     pub fn set_duty_cycle(&mut self, duty_cycle: DutyCycle) {
         self.duty_cycle = duty_cycle;

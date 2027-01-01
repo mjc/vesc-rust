@@ -90,7 +90,8 @@ fn selected_realtime_handler_treats_partial_mask2_as_zero() {
 }
 
 #[test]
-fn fixed_realtime_telemetry_refreshes_voltage_and_both_temperatures() {
+fn fixed_and_selected_replies_share_live_readings_in_their_own_wire_order() {
+    use refloat_protocol::RtMask1;
     let voltage = vescpkg_rs::Voltage::from_volts(74.5);
     let mosfet =
         vescpkg_rs::MosfetTemperature::new(vescpkg_rs::Temperature::from_degrees_celsius(43.2));
@@ -101,35 +102,37 @@ fn fixed_realtime_telemetry_refreshes_voltage_and_both_temperatures() {
         mosfet,
         motor,
     );
-    let mut payloads = sample_all_data_payloads();
-    let temperatures = sample_fixed_telemetry(&mut payloads, firmware.telemetry());
-
+    let mut state = FloatOutBoyPackageState::new(sample_all_data_payloads());
+    let mut request = |packet: &[u8]| {
+        let (handled, bytes) = send_app_data_reply(
+            &mut state,
+            firmware.telemetry(),
+            SystemInstant::from_ticks(30_001),
+            packet,
+        );
+        assert!(handled);
+        bytes
+    };
+    request(&[101, FloatOutBoyAppDataCommand::Remote.id(), 127]);
+    let fixed = request(&[101, FloatOutBoyAppDataCommand::RealtimeDataInternal.id()]);
+    // Command 31 starts its fixed, half-precision fields after a 12-byte header.
+    let field = |index: usize| &fixed[12 + index * 2..14 + index * 2];
+    for (index, value) in [(9, 74.5), (11, 43.2), (12, 54.1), (18, 1.0)] {
+        assert_eq!(
+            field(index),
+            vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes()
+        );
+    }
+    let mask = RtMask1::BATTERY_VOLTAGE
+        | RtMask1::MOSFET_TEMP
+        | RtMask1::MOTOR_TEMP
+        | RtMask1::REMOTE_INPUT
+        | RtMask1::LOOP_FREQUENCY;
+    let selected = request(&selected_packet(0, mask.bits(), &[]));
     assert_eq!(
-        payloads.motor_battery_voltage(),
-        BatteryVoltage::new(voltage)
+        &selected[15..],
+        [field(9), field(11), field(12), field(18), field(1)].concat()
     );
-    assert_eq!(
-        temperatures,
-        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::new(mosfet, motor)
-    );
-}
-
-#[test]
-fn selected_live_values_are_prepared_without_request_masks() {
-    let frequency_hz = vescpkg_rs::SampleRate::from_hertz(832.0);
-    let input = SignedRatio::from_ratio_const(0.75);
-    let selected = || selected_live_values(frequency_hz, input);
-    assert_eq!(
-        selected(),
-        FloatOutBoyRealtimeLiveValues::default()
-            .with_control_frequency(frequency_hz)
-            .with_remote_input(input)
-    );
-    let remote = selected();
-    assert_f32_eq!(remote.remote_input().as_ratio(), 0.75);
-    let frequency = selected();
-    assert_eq!(frequency.control_frequency(), frequency_hz);
-    assert_f32_eq!(frequency.remote_input().as_ratio(), 0.75);
 }
 
 #[test]

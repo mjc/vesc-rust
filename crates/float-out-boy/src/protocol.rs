@@ -38,7 +38,6 @@ pub use vesc_protocol::buffer::{
     truncating_u64_to_u32,
 };
 
-pub use self::realtime::FloatOutBoyRealtimeMotorTemperatures;
 pub(crate) use self::realtime::FloatOutBoyRealtimeSelectedData;
 pub use self::realtime::{
     FLOAT_OUT_BOY_REALTIME_DATA_ITEMS, FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS,

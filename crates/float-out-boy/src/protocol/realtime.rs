@@ -11,8 +11,7 @@ use crate::package::RideData;
 use vesc_protocol::buffer::{BeWriter, CursorError, flag_if};
 use vescpkg_rs::{
     Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, GnssSnapshot,
-    MosfetTemperature, MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant,
-    VescSeconds,
+    MotorCurrent, SampleRate, SignedRatio, SystemInstant, VescSeconds,
 };
 
 /// Numeric width selected by command 33 control bit zero.
@@ -130,7 +129,7 @@ impl FloatOutBoyRealtimeSelectedData {
 
 macro_rules! realtime_data_items {
     (
-        project($payloads:ident, $live:ident);
+        project($payloads:ident, $live:ident, $telemetry:ident);
         always { $( $always:ident => $always_id:literal => $always_value:expr, )+ }
         runtime { $( $runtime:ident => $runtime_id:literal => $runtime_value:expr, )+ }
         recorded { $( $recorded:ident, )+ }
@@ -228,6 +227,7 @@ macro_rules! realtime_data_items {
             $payloads: &RideData,
             item: FloatOutBoyRealtimeDataItem,
             $live: &FloatOutBoyRealtimeLiveValues,
+            $telemetry: vescpkg_rs::FirmwareMotorTelemetry,
         ) -> f32 {
             match item {
                 $(FloatOutBoyRealtimeDataItem::$always => $always_value,)+
@@ -242,7 +242,7 @@ macro_rules! realtime_data_items {
 // Projections mirror `cmd_realtime_data` at `third_party/float-out-boy/src/main.c:1943-1948`;
 // motor speed stays in the km/h expected by the VESC Tool consumer.
 realtime_data_items! {
-    project(payloads, live);
+    project(payloads, live, telemetry);
     always {
         ControlDt => "control.dt" => live.control_period().as_seconds() * 1000.0,
         ControlFrequency => "control.freq" => live.control_frequency().as_hertz(),
@@ -253,10 +253,10 @@ realtime_data_items! {
         MotorDirectionalCurrent => "dir_current" => payloads.directional_motor_current().current().as_amps(),
         MotorFilteredCurrent => "filt_current" => payloads.filtered_motor_current().current().as_amps(),
         MotorDutyCycle => "duty_cycle" => payloads.duty_cycle().ratio().as_ratio(),
-        MotorBatteryVoltage => "batt_voltage" => payloads.motor_battery_voltage().voltage().as_volts(),
+        MotorBatteryVoltage => "batt_voltage" => telemetry.input_voltage().voltage().as_volts(),
         MotorBatteryCurrent => "batt_current" => payloads.battery_current().current().as_amps(),
-        MotorMosfetTemperature => "mosfet_temp" => live.temperatures().mosfet().temperature().as_degrees_celsius(),
-        MotorTemperature => "motor_temp" => live.temperatures().motor().temperature().as_degrees_celsius(),
+        MotorMosfetTemperature => "mosfet_temp" => telemetry.mosfet_temperature().temperature().as_degrees_celsius(),
+        MotorTemperature => "motor_temp" => telemetry.motor_temperature().temperature().as_degrees_celsius(),
         ImuPitch => "pitch" => payloads.pitch().as_degrees(),
         ImuBalancePitch => "balance_pitch" => payloads.balance_pitch().as_degrees(),
         ImuRoll => "roll" => payloads.roll().as_degrees(),
@@ -305,12 +305,6 @@ vescpkg_rs::typed_field_groups! {
         filtered: DirectionalMotorCurrent => filtered,
         battery: BatteryCurrent => battery,
     }
-    /// Float Out Boy realtime motor-temperature values that are always sent.
-    #[derive(Default)]
-    pub struct FloatOutBoyRealtimeMotorTemperatures {
-        mosfet: MosfetTemperature => mosfet => with_mosfet,
-        motor: MotorTemperature => motor => with_motor,
-    }
     /// Float Out Boy runtime setpoint values sent only while running.
     #[derive(Default)]
     pub struct FloatOutBoyRealtimeRuntimeSetpoints {
@@ -321,17 +315,16 @@ vescpkg_rs::typed_field_groups! {
         turn_tilt: Angle => turn_tilt,
         remote: Angle => remote,
     }
-    /// Live values outside the cached all-data payload.
+    /// Ride and IMU values shared by the two realtime formats.
     #[derive(Default)]
     pub struct FloatOutBoyRealtimeLiveValues {
         control_period: VescSeconds => control_period,
-        control_frequency: SampleRate => control_frequency => with_control_frequency,
+        control_frequency: SampleRate => control_frequency,
         control_latency: f32 => control_latency,
-        remote_input: SignedRatio => remote_input => with_remote_input,
+        remote_input: SignedRatio => remote_input,
         atr_accel_diff: f32 => atr_accel_diff,
         atr_speed_boost: f32 => atr_speed_boost,
         atr_transition_boost: f32 => atr_transition_boost,
-        temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
     }
     /// Float Out Boy realtime tail fields appended after conditional payload values.
     ///
