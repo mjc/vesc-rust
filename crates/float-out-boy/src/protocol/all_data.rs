@@ -9,7 +9,7 @@ use super::{
     saturating_trunc_f32_to_i16, saturating_trunc_f32_to_u8, truncating_u64_to_u32,
 };
 use crate::package::RideData;
-use vesc_protocol::buffer::{BeWriter, CursorError};
+use vesc_protocol::buffer::CursorError;
 use vescpkg_rs::{
     AmpHoursCharged, AmpHoursDischarged, BatteryLevel, FirmwareFaultWireCode, MotorCurrent,
     OdometerMeters, Temperature, TripDistance, VescMessage, WattHoursCharged, WattHoursDischarged,
@@ -170,16 +170,8 @@ pub(super) fn compat_state_and_switch_bytes(payloads: &RideData) -> [u8; 2] {
 }
 
 impl RideData {
-    /// Encode the compact all-data base response bytes.
-    ///
-    /// C map: `cmd_all_data` writes degree-valued IMU fields with scale 10 at
-    /// `third_party/float-out-boy/src/main.c:1328-1365`; Rust stores the source IMU
-    /// readings as typed radians and converts at this wire boundary.
-    #[must_use]
-    pub fn encode_base_response(&self, mode: u8, live: &FloatOutBoyAllDataLiveValues) -> [u8; 34] {
-        self.base_wire_frame(mode, live).to_wire_bytes()
-    }
-
+    // The IMU readings are stored as radians. Convert to degrees here for
+    // cmd_send_all_data's scale-10 fields (main.c:1328-1365).
     fn base_wire_frame(
         &self,
         mode: u8,
@@ -272,36 +264,44 @@ impl RideData {
     /// # Errors
     ///
     /// Returns [`CursorError`] when `out` cannot hold the encoded response.
-    #[cfg(test)]
-    #[inline]
-    pub fn encode_response_into(
-        &self,
-        live: FloatOutBoyAllDataLiveValues,
-        mode: u8,
-        out: &mut [u8],
-    ) -> Result<usize, CursorError> {
-        self.encode_response_ref_into(&live, mode, out)
-    }
-
-    pub(crate) fn encode_response_ref_into(
+    pub(crate) fn encode_response_into(
         &self,
         live: &FloatOutBoyAllDataLiveValues,
         mode: u8,
         out: &mut [u8],
     ) -> Result<usize, CursorError> {
-        let mut writer = BeWriter::new(out);
-        writer.write_bytes(&self.encode_base_response(mode, live))?;
+        let mut remaining = write_block(out, AllDataBaseResponse::WIRE_LEN, |dst| {
+            self.base_wire_frame(mode, live).encode(dst)
+        })?;
         if mode >= 2 {
-            writer.write_bytes(&Self::mode2_wire_block(live).to_wire_bytes())?;
+            remaining = write_block(remaining, AllDataMode2Block::WIRE_LEN, |dst| {
+                Self::mode2_wire_block(live).encode(dst)
+            })?;
         }
         if mode >= 3 {
-            writer.write_bytes(&Self::mode3_wire_block(live).to_wire_bytes())?;
+            remaining = write_block(remaining, AllDataMode3Block::WIRE_LEN, |dst| {
+                Self::mode3_wire_block(live).encode(dst)
+            })?;
         }
         if mode >= 4 {
-            writer.write_bytes(&self.mode4_wire_block().to_wire_bytes())?;
+            remaining = write_block(remaining, AllDataMode4Block::WIRE_LEN, |dst| {
+                self.mode4_wire_block().encode(dst)
+            })?;
         }
-        Ok(writer.written())
+        let unused = remaining.len();
+        Ok(out.len().wrapping_sub(unused))
     }
+}
+
+fn write_block(
+    out: &mut [u8],
+    len: usize,
+    encode: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> Result<&mut [u8], CursorError> {
+    let error = CursorError::new(out.len(), len);
+    let (block, tail) = out.split_at_mut_checked(len).ok_or(error)?;
+    encode(block).ok_or(error)?;
+    Ok(tail)
 }
 
 fn scaled_u8(value: f32, scale: f32) -> u8 {

@@ -18,7 +18,7 @@ fn encode_all_data(
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; 64];
     let len = payloads
-        .encode_response_into(live, mode, &mut buf)
+        .encode_response_into(&live, mode, &mut buf)
         .expect("all-data response fits in 64 bytes");
     buf[..len].to_vec()
 }
@@ -281,13 +281,42 @@ fn package_author_reads_realtime_data_item_ids_as_typed_contract() {
 fn package_author_encodes_all_data_base_response_like_float_out_boy_v1_2_1() {
     let payload = crate::package::test_support::sample_all_data_payloads();
 
+    let mut buf = [0; 34];
+    let live = crate::package::test_support::sample_reply_telemetry();
+    assert_eq!(payload.encode_response_into(&live, 1, &mut buf), Ok(34));
     assert_eq!(
-        payload.encode_base_response(1, &crate::package::test_support::sample_reply_telemetry()),
+        buf,
         [
             101, 10, 1, 0, 90, 2, 176, 254, 226, 33, 18, 30, 20, 133, 128, 123, 138, 118, 143, 5,
             38, 132, 2, 208, 4, 176, 0, 30, 0, 50, 255, 236, 103, 6,
         ]
     );
+}
+
+#[test]
+fn all_data_short_buffers_stop_before_the_first_incomplete_block() {
+    let ride = crate::package::test_support::sample_all_data_payloads();
+    let live = crate::package::test_support::sample_reply_telemetry();
+    let full = encode_all_data(
+        &ride,
+        crate::package::test_support::sample_reply_telemetry(),
+        4,
+    );
+    let mut start = 0;
+    for width in [34, 7, 13, 4] {
+        for remaining in 0..width {
+            let mut buf = [0xaa; 58];
+            let result = ride.encode_response_into(&live, 4, &mut buf[..start + remaining]);
+            assert_eq!(
+                result,
+                Err(vesc_protocol::CursorError::new(remaining, width))
+            );
+            assert_eq!(buf[..start], full[..start]);
+            assert!(buf[start..].iter().all(|&byte| byte == 0xaa));
+        }
+        start += width;
+    }
+    assert_eq!(start, full.len());
 }
 
 #[test]

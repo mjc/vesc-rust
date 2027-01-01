@@ -174,7 +174,7 @@ pub(in crate::package) fn all_data(
     )));
     reply
         .write_with_scratch(|buf| {
-            data.encode_response_ref_into(&live, mode, buf)
+            data.encode_response_into(&live, mode, buf)
                 .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })
         .ok()
