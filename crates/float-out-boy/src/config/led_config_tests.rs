@@ -19,28 +19,56 @@ fn invalid_led_update_does_not_change_either_output() {
     let expected_hardware = hardware;
     let mut invalid_effects = valid;
     invalid_effects[225] = 255;
-    assert!(!decode_led_update_into(
-        &invalid_effects,
-        &mut effects,
-        Some(&mut hardware)
-    ));
+    assert!(decode_led_update_into(&invalid_effects, &mut effects, Some(&mut hardware)).is_none());
     assert_eq!(effects, expected_effects);
     assert_eq!(hardware, expected_hardware);
     let mut invalid_hardware = valid;
     invalid_hardware[243] = 255;
-    assert!(!decode_led_update_into(
-        &invalid_hardware,
-        &mut effects,
-        Some(&mut hardware)
-    ));
+    assert!(decode_led_update_into(&invalid_hardware, &mut effects, Some(&mut hardware)).is_none());
     assert_eq!(effects, expected_effects);
     assert_eq!(hardware, expected_hardware);
-    assert!(decode_led_update_into(
-        &invalid_hardware,
-        &mut effects,
-        None
-    ));
+    assert!(decode_led_update_into(&invalid_hardware, &mut effects, None).is_some());
     assert_eq!(hardware, expected_hardware);
+}
+
+#[test]
+fn led_update_requires_exactly_the_requested_blocks_before_committing() {
+    let wire = FLOAT_OUT_BOY_DEFAULT_CONFIG;
+    let (hardware, effects) = FloatOutBoyConfigImage::defaults().led_configs().unwrap();
+    let mut old_effects = effects;
+    old_effects.on = !effects.on;
+    let mut old_hardware = hardware;
+    old_hardware.pin = FloatOutBoyLedPin::C9;
+    for len in 0..=wire.len() {
+        let mut actual = old_effects;
+        let mut pins = old_hardware;
+        let full = len >= 247;
+        assert_eq!(
+            decode_led_update_into(&wire[..len], &mut actual, Some(&mut pins)).is_some(),
+            full,
+            "full update at {len}"
+        );
+        assert_eq!(actual, if full { effects } else { old_effects });
+        assert_eq!(pins, if full { hardware } else { old_hardware });
+
+        actual = old_effects;
+        let effects_only = len >= 232;
+        assert_eq!(
+            decode_led_update_into(&wire[..len], &mut actual, None).is_some(),
+            effects_only,
+            "effects update at {len}"
+        );
+        assert_eq!(actual, if effects_only { effects } else { old_effects });
+    }
+}
+
+#[test]
+fn native_led_blocks_are_fixed_size_borrows() {
+    let config = super::FloatOutBoyConfig::defaults();
+    let effects: &[u8; 52] = config.led_effects_bytes();
+    let hardware: &[u8; 15] = config.hardware_led_config_bytes();
+    assert_eq!(effects, &FLOAT_OUT_BOY_DEFAULT_CONFIG[180..232]);
+    assert_eq!(hardware, &FLOAT_OUT_BOY_DEFAULT_CONFIG[232..247]);
 }
 
 #[test]

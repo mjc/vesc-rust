@@ -48,10 +48,22 @@ impl<T: PackU32> AtomicPacked<T> {
         T::unpack_u32(self.raw.load(Ordering::Acquire))
     }
 
+    /// Load in the global sequentially consistent order.
+    #[inline]
+    pub fn load_sequential(&self) -> T {
+        T::unpack_u32(self.raw.load(Ordering::SeqCst))
+    }
+
     /// Encode and store `value` (`Ordering::Release`).
     #[inline]
     pub fn store(&self, value: T) {
         self.raw.store(value.pack_u32(), Ordering::Release);
+    }
+
+    /// Store in the global sequentially consistent order.
+    #[inline]
+    pub fn store_sequential(&self, value: T) {
+        self.raw.store(value.pack_u32(), Ordering::SeqCst);
     }
 
     /// Replace the value and return the previous decoded value (`Ordering::AcqRel`).

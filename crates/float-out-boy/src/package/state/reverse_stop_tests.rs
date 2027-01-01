@@ -88,6 +88,61 @@ fn reverse_stop_enters_below_minus_150_erpm_and_targets_13_degrees() {
 }
 
 #[test]
+fn reverse_stop_distance_entry_keeps_the_strict_two_step_threshold() {
+    let mut reverse = ReverseStop::new();
+    let elapsed = VescSeconds::from_seconds(1.0 / 832.0);
+
+    reverse.update(
+        Distance::from_meters(-0.02),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::ZERO,
+        SystemInstant::from_ticks(1),
+        true,
+        elapsed,
+    );
+    assert!(!reverse.active());
+
+    reverse.update(
+        Distance::from_meters(-0.0201),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::ZERO,
+        SystemInstant::from_ticks(2),
+        true,
+        elapsed,
+    );
+    assert!(reverse.active());
+}
+
+#[test]
+fn reset_restarts_ramp_tracking_from_the_new_distance_origin() {
+    let mut reverse = ReverseStop::new();
+    let elapsed = VescSeconds::from_seconds(1.0 / 832.0);
+    reverse.reset(Distance::from_meters(1.0));
+    reverse.update(
+        Distance::from_meters(0.97),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::ZERO,
+        SystemInstant::from_ticks(1),
+        true,
+        elapsed,
+    );
+    assert!(reverse.active());
+
+    reverse.reset(Distance::from_meters(4.0));
+    assert!(!reverse.active());
+    reverse.update(
+        Distance::from_meters(3.97),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::ZERO,
+        SystemInstant::from_ticks(2),
+        true,
+        elapsed,
+    );
+    assert!(reverse.active());
+    assert_eq!(reverse.setpoint(), Angle::ZERO);
+}
+
+#[test]
 fn reverse_stop_blocks_only_backward_push_start_when_enabled() {
     assert!(!ReverseStop::blocks_push_start(
         false,

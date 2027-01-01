@@ -15,7 +15,7 @@ fn state_transition_stop_action_sets_ready_and_clears_wheelslip() {
     let previous = running_normal().with_wheelslip(FloatOutBoyWheelSlipState::Detected);
     let output = apply_float_out_boy_transition(
         previous,
-        FloatOutBoyStateTransition::Stop(FloatOutBoyStopCondition::Quickstop),
+        FloatOutBoyStateTransition::fault(FloatOutBoyStopCondition::Quickstop),
     );
 
     // Upstream `state_stop` writes READY and clears wheelslip at
@@ -35,8 +35,10 @@ fn state_transition_flywheel_footpad_stop_preserves_stop_reason() {
     let previous = running_normal()
         .with_stop_condition(FloatOutBoyStopCondition::Pitch)
         .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
-    let output =
-        apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::FlywheelFootpadStop);
+    let output = apply_float_out_boy_transition(
+        previous,
+        FloatOutBoyStateTransition::Stop(FloatOutBoyStopCause::FlywheelFootpad),
+    );
 
     assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(output.stop_condition(), FloatOutBoyStopCondition::Pitch);
@@ -86,7 +88,7 @@ fn state_transition_preserves_pushback_without_stop_or_engage() {
     let previous =
         running_normal().with_setpoint_adjustment(FloatOutBoySetpointAdjustment::PushbackDuty);
 
-    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::None);
+    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::Hold);
 
     assert_eq!(
         output.setpoint_adjustment(),
@@ -107,7 +109,7 @@ fn state_transition_records_requested_stop_conditions_as_ready() {
     ] {
         let output = apply_float_out_boy_transition(
             running_normal(),
-            FloatOutBoyStateTransition::Stop(condition),
+            FloatOutBoyStateTransition::fault(condition),
         );
 
         assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);

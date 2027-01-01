@@ -574,21 +574,11 @@ fn torque_tilt_covers_source_threshold_regen_limit_and_return() {
         filtered_torque: compat_torque(100.0),
         ..input()
     };
-    state.update_torque(
-        balance,
-        &driving,
-        driving.direction(),
-        VescSeconds::from_seconds(0.01),
-    );
+    state.update_torque(balance, &driving, VescSeconds::from_seconds(0.01));
     let active = state.torque.value();
     assert!(active.is_positive());
     for _ in 0..100 {
-        state.update_torque(
-            balance,
-            &input(),
-            input().direction(),
-            VescSeconds::from_seconds(0.01),
-        );
+        state.update_torque(balance, &input(), VescSeconds::from_seconds(0.01));
     }
     assert!(state.torque.value() < active);
 }
@@ -860,12 +850,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
         ..input()
     };
     for _ in 0..100 {
-        state.update_brake(
-            balance,
-            &braking,
-            braking.direction(),
-            VescSeconds::from_seconds(0.01),
-        );
+        state.update_brake(balance, &braking, VescSeconds::from_seconds(0.01));
     }
     let sustained = state.brake.value();
     assert!(sustained.is_positive());
@@ -874,12 +859,7 @@ fn brake_and_turn_tilt_cover_source_gates_saturation_direction_and_return() {
             motor_current: MotorCurrent::new(Current::ZERO),
             ..braking
         };
-        state.update_brake(
-            balance,
-            &coasting,
-            coasting.direction(),
-            VescSeconds::from_seconds(0.01),
-        );
+        state.update_brake(balance, &coasting, VescSeconds::from_seconds(0.01));
     }
     assert!(state.brake.value() < sustained);
 
@@ -1086,18 +1066,17 @@ fn brake_tilt_releases_after_pitch_crosses_neutral_even_under_regen() {
                 motor_current: MotorCurrent::new(Current::from_amps(-5.0)),
                 ..input()
             };
-            let smoothing = sample.direction();
             assert!(sample.motor_current.is_negative());
             for _ in 0..1000 {
-                state.update_brake(config.balance(), &sample, smoothing, dt);
+                state.update_brake(config.balance(), &sample, dt);
             }
             let sustained = state.brake.value().as_degrees() * direction;
             assert!(sustained > 0.5);
             sample.balance_pitch = -sample.balance_pitch;
-            state.update_brake(config.balance(), &sample, smoothing, dt);
+            state.update_brake(config.balance(), &sample, dt);
             assert!(state.brake.value().as_degrees() * direction > sustained * 0.9);
             for _ in 0..3000 {
-                state.update_brake(config.balance(), &sample, smoothing, dt);
+                state.update_brake(config.balance(), &sample, dt);
             }
             assert!(state.brake.value().as_degrees().abs() < 0.001);
         }

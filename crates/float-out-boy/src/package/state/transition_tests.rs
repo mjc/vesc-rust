@@ -219,16 +219,17 @@ fn app_data_running_flywheel_pressed_footpad_stops_like_upstream_fix() {
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Flywheel);
-    state
-        .flywheel
-        .activate(crate::config::FloatOutBoyFlywheelConfig {
+    state.flywheel.activate(
+        crate::config::FloatOutBoyFlywheelConfig {
             kp_raw: 0,
             kp2_raw: 0,
             duty_angle_raw: 0,
             duty_threshold_raw: 0,
             duty_speed_half_deg_s: 10,
             relaxed_roll: false,
-        });
+        },
+        (Angle::from_degrees(90.0), Angle::ZERO),
+    );
 
     tick(&mut state, &telemetry, lifecycle.as_ticks());
 
@@ -1113,16 +1114,17 @@ fn flywheel_footpad_press_latches_abort_even_when_roll_fault_expires() {
     telemetry.set_imu_ready(true);
     telemetry.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Flywheel);
-    state
-        .flywheel
-        .activate(crate::config::FloatOutBoyFlywheelConfig {
+    state.flywheel.activate(
+        crate::config::FloatOutBoyFlywheelConfig {
             kp_raw: 0,
             kp2_raw: 0,
             duty_angle_raw: 0,
             duty_threshold_raw: 0,
             duty_speed_half_deg_s: 10,
             relaxed_roll: false,
-        });
+        },
+        (Angle::from_degrees(90.0), Angle::ZERO),
+    );
 
     super::super::test_support::tick(&mut state, &telemetry, 5_000);
     let stopped = state.all_data_payloads().ride_state();

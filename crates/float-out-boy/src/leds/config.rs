@@ -407,15 +407,6 @@ impl Default for FloatOutBoyLedsConfig {
     }
 }
 
-/// Runtime LED enable overrides owned by package state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatOutBoyLedRuntimeStatus {
-    /// Whether LED rendering is enabled.
-    pub enabled: bool,
-    /// Whether headlights are enabled.
-    pub headlights_enabled: bool,
-}
-
 vescpkg_rs::wire_enum! {
 /// Float Out Boy physical LED strip order.
 pub enum FloatOutBoyLedStripOrder {
@@ -465,11 +456,31 @@ pub enum FloatOutBoyLedTravelDirection {
     Reversed,
 }
 
+/// Startup telemetry must be rejected before reading the rest of the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LedRunState {
+    Disabled,
+    Ready,
+    Running,
+}
+
+impl LedRunState {
+    pub(crate) const fn new(state: crate::FloatOutBoyRunState) -> Option<Self> {
+        use crate::FloatOutBoyRunState as Run;
+        match state {
+            Run::Startup => None,
+            Run::Disabled => Some(Self::Disabled),
+            Run::Ready => Some(Self::Ready),
+            Run::Running => Some(Self::Running),
+        }
+    }
+}
+
 /// Inputs copied into one pure 30 Hz LED state update.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FloatOutBoyLedUpdate {
+pub struct FloatOutBoyLedUpdate<State = crate::FloatOutBoyRunState> {
     /// Current package run state.
-    pub run_state: crate::FloatOutBoyRunState,
+    pub run_state: State,
     /// Current package operating mode.
     pub mode: crate::FloatOutBoyMode,
     /// Sign convention for motor distance changes.
@@ -490,6 +501,25 @@ pub struct FloatOutBoyLedUpdate {
     pub battery_current_saturation: f32,
     /// Whether motor distance changed during this update.
     pub moving: bool,
+}
+
+#[cfg(test)]
+impl FloatOutBoyLedUpdate {
+    pub(crate) fn active(self) -> Option<FloatOutBoyLedUpdate<LedRunState>> {
+        Some(FloatOutBoyLedUpdate {
+            run_state: LedRunState::new(self.run_state)?,
+            mode: self.mode,
+            travel_direction: self.travel_direction,
+            footpad: self.footpad,
+            pitch_degrees: self.pitch_degrees,
+            distance: self.distance,
+            battery_level: self.battery_level,
+            duty_cycle: self.duty_cycle,
+            motor_current_saturation: self.motor_current_saturation,
+            battery_current_saturation: self.battery_current_saturation,
+            moving: self.moving,
+        })
+    }
 }
 
 #[cfg(test)]

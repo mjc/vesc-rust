@@ -458,60 +458,82 @@ fn lcm_runs_lock_free_in_app_data_and_syncs_brightness_via_lcm_sync_word() {
 
 #[test]
 fn runtime_flags_pack_and_unpack_every_field() {
-    use super::state::{ControllerInputSource, RuntimeFlagsSnapshot};
+    use super::state::RuntimeFlagsSnapshot;
     use crate::protocol::FloatOutBoyMode;
 
-    for source in [
-        ControllerInputSource::Disabled,
-        ControllerInputSource::Remote,
-        ControllerInputSource::Ppm,
-    ] {
-        for mode in [0_u8, 1, 5, 15] {
-            for ride_mode in [
-                FloatOutBoyMode::Normal,
-                FloatOutBoyMode::Handtest,
-                FloatOutBoyMode::Flywheel,
-            ] {
-                for ack in [0_u8, 1, 31, 63] {
-                    for bits in 0_u8..128 {
-                        let internal = bits & 1 != 0;
-                        let external = bits & 2 != 0;
-                        let running = bits & 4 != 0;
-                        let configured = bits & 8 != 0;
-                        let bms = bits & 16 != 0;
-                        let enabled = bits & 32 != 0;
-                        let headlights = bits & 64 != 0;
-                        let flags = vescpkg_rs::AtomicPacked::new(RuntimeFlagsSnapshot::new());
-                        let packed = RuntimeFlagsSnapshot::new()
-                            .with_controller_input_source(source)
-                            .with_hardware_led_mode_id(mode)
-                            .with_internal_leds_capable(internal)
-                            .with_external_leds_enabled(external)
-                            .with_lights_enabled(enabled)
-                            .with_headlights_enabled(headlights)
-                            .with_lights_cmd_ack(ack)
-                            .with_running(running)
-                            .with_startup_configured(configured)
-                            .with_bms_enabled(bms)
-                            .with_mode(ride_mode);
-                        flags.store(packed);
-                        let loaded = flags.load();
-                        assert_eq!(loaded.controller_input_source(), source);
-                        assert_eq!(loaded.hardware_led_mode_id(), mode);
-                        assert_eq!(loaded.internal_leds_capable(), internal);
-                        assert_eq!(loaded.external_leds_enabled(), external);
-                        assert_eq!(loaded.lights_enabled(), enabled);
-                        assert_eq!(loaded.headlights_enabled(), headlights);
-                        assert_eq!(loaded.lights_cmd_ack(), ack);
-                        assert_eq!(loaded.is_running(), running);
-                        assert_eq!(loaded.startup_configured(), configured);
-                        assert_eq!(loaded.bms_enabled(), bms);
-                        assert_eq!(loaded.mode(), ride_mode);
-                    }
+    for mode in 0_u8..=3 {
+        for ride_mode in [
+            FloatOutBoyMode::Normal,
+            FloatOutBoyMode::Handtest,
+            FloatOutBoyMode::Flywheel,
+        ] {
+            for ack in [0_u8, 1, 31, 63] {
+                for bits in 0_u8..64 {
+                    let internal = bits & 1 != 0;
+                    let external = mode & 2 != 0;
+                    let running = bits & 2 != 0;
+                    let configured = bits & 4 != 0;
+                    let bms = bits & 8 != 0;
+                    let enabled = bits & 16 != 0;
+                    let headlights = bits & 32 != 0;
+                    let flags = vescpkg_rs::AtomicPacked::new(RuntimeFlagsSnapshot::new());
+                    let packed = RuntimeFlagsSnapshot::new()
+                        .with_hardware_led_mode_id(mode)
+                        .with_internal_leds_capable(internal)
+                        .with_lights_enabled(enabled)
+                        .with_headlights_enabled(headlights)
+                        .with_lights_cmd_ack(ack)
+                        .with_running(running)
+                        .with_startup_configured(configured)
+                        .with_bms_enabled(bms)
+                        .with_mode(ride_mode);
+                    flags.store(packed);
+                    let loaded = flags.load();
+                    assert_eq!(loaded.hardware_led_mode_id(), mode);
+                    assert_eq!(loaded.internal_leds_capable(), internal);
+                    assert_eq!(loaded.external_leds_enabled(), external);
+                    assert_eq!(loaded.lights_enabled(), enabled);
+                    assert_eq!(loaded.headlights_enabled(), headlights);
+                    assert_eq!(loaded.lights_cmd_ack(), ack);
+                    assert_eq!(loaded.is_running(), running);
+                    assert_eq!(loaded.startup_configured(), configured);
+                    assert_eq!(loaded.bms_enabled(), bms);
+                    assert_eq!(loaded.mode(), ride_mode);
                 }
             }
         }
     }
+}
+
+#[test]
+fn lights_control_response_matches_refloat_golden_bytes() {
+    let fw = FirmwareTest::new();
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    main.step().unwrap();
+    let send = |bytes: &[u8]| {
+        pkg.dispatch_app_data(bytes)
+            .unwrap()
+            .as_bytes()
+            .unwrap()
+            .to_vec()
+    };
+    // A short packet or zero low mask byte is a query, even with upper mask bits.
+    assert_eq!(send(&[101, 20, 0, 0, 0, 3]), [101, 20, 3]);
+    assert_eq!(send(&[101, 20, 1, 2, 3, 0, 0]), [101, 20, 3]);
+    assert_eq!(pkg.shared().main_cmd_queue.len(), 0);
+    // Keep partial updates pending until Main consumes them. Unknown bits
+    // and trailing bytes must not change the other light.
+    for (mask, value, expected) in [(3, 0, 0), (1, 1, 1), (2, 2, 3), (1, 0, 2), (128, 0, 2)] {
+        assert_eq!(
+            send(&[101, 20, 1, 2, 3, mask, value | 0xfc, 99]),
+            [101, 20, expected]
+        );
+    }
+    assert_eq!(pkg.shared().main_cmd_queue.len(), 5);
+    main.step().unwrap();
+    assert_eq!(send(&[101, 20]), [101, 20, 2]);
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
 }
 
 #[test]

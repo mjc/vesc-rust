@@ -1,5 +1,5 @@
 use super::*;
-use crate::package::{custom_config, imu_callback, test_support, threads};
+use crate::package::{imu_callback, test_support, threads};
 
 impl StartupSignal {
     pub(crate) const fn is_present(&self) -> bool {
@@ -48,32 +48,27 @@ impl FloatOutBoyShared {
         let ride = state.ride_telemetry_snapshot();
         let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
         state.config.encode_into_bytes(&mut raw);
-        let mut cfg_words =
-            vescpkg_rs::PackedWords::<{ custom_config::CONFIG_SEQLOCK_WORDS }>::ZERO;
-        cfg_words.pack_from(&raw);
-
         let (main_to_imu, mut main_tx) = vescpkg_rs::Seqlock::new_pair(fast);
         let (imu_to_main, imu_tx) =
             vescpkg_rs::Seqlock::new_pair(imu_callback::ImuToMainTelemetry::default());
         let (ride_telemetry, _) = vescpkg_rs::Seqlock::new_pair(ride);
-        let (active_config, _) = vescpkg_rs::Seqlock::new_pair(cfg_words);
+        let (active_config, _) = vescpkg_rs::Seqlock::new_pair(raw);
         let (alerts_history, _) = vescpkg_rs::Seqlock::new_pair(state.alert_tracker);
         let (main_to_aux, _) = vescpkg_rs::Seqlock::new_pair(threads::AuxLedState::default());
 
         main_to_imu.write_ref(&mut main_tx, &fast);
         ride_telemetry.write_ref(&mut main_tx, &ride);
-        active_config.write_ref(&mut main_tx, &cfg_words);
+        active_config.write_ref(&mut main_tx, &raw);
 
         let (aux_events, aux_event_tx, _aux_event_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (main_cmd_queue, main_cmd_tx, main_cmd_rx) = vescpkg_rs::SpscQueue::new_parts();
         let (recorder_queue, recorder_tx, recorder_rx) = vescpkg_rs::SpscQueue::new_parts();
         let runtime_flags = vescpkg_rs::AtomicPacked::new(state.runtime_flags_snapshot());
-        let lcm_sync = vescpkg_rs::AtomicPacked::new(
-            state
-                .pending_lcm
-                .take()
-                .unwrap_or_else(|| state.lcm_sync_snapshot()),
-        );
+        let lcm_sync =
+            vescpkg_rs::AtomicPacked::new(match core::mem::take(&mut state.pending_lcm) {
+                super::lcm::LcmUpdate::Unchanged => state.lcm_update(),
+                update => update,
+            });
         let (main_state, main_state_perm) = vescpkg_rs::OwnerCell::new_pair(state);
         let (aux_leds, leds_perm) =
             vescpkg_rs::OwnerCell::new_pair(FloatOutBoyInternalLedOwner::default());
@@ -103,8 +98,10 @@ impl FloatOutBoyShared {
             runtime_flags,
             lcm_sync,
             recorder_status: vescpkg_rs::AtomicPacked::new(
-                super::data_recorder::RecorderStatus::Idle,
+                super::data_recorder::RecorderStatus::IDLE,
             ),
+            recorder_capture_active: core::sync::atomic::AtomicBool::new(false),
+            recorder_reset_phase: core::sync::atomic::AtomicBool::new(false),
         };
         let tokens = FloatOutBoyStartTokens {
             main_seed: MainWorkerSeed {
@@ -150,8 +147,10 @@ impl FloatOutBoyShared {
                 let prev_dirty = state.active_config_dirty;
                 let prev_alerts_dirty = state.alerts_dirty;
                 let prev_published = state.main_to_aux_publish;
+                state.active_config_dirty = true;
+                state.alerts_dirty = true;
                 self.publish_initial(state, &mut seed.tx);
-                self.publish_main_to_aux(state, &mut seed.tx.tx, None);
+                self.publish_main_to_aux(state, &mut seed.tx.tx);
                 state.active_config_dirty = prev_dirty;
                 state.alerts_dirty = prev_alerts_dirty;
                 state.main_to_aux_publish = prev_published;
@@ -177,7 +176,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn default_test_value() -> Self {
         use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
-            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+            Box::pin_with(Self::init_in_place(Angle::ZERO)).expect("infallible initializer"),
         )
     }
 
@@ -207,7 +206,12 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn seed_startup_config(&mut self, bytes: &[u8]) {
-        if self.config.parse_into_staging(bytes).is_some() {
+        if bytes
+            .try_into()
+            .ok()
+            .and_then(|raw| self.config.parse_into_staging(raw))
+            .is_some()
+        {
             self.finalize_startup_config();
         } else {
             self.startup = StartupConfig::Unloaded;
@@ -238,15 +242,18 @@ impl FloatOutBoyPackageState {
         &self,
         timestamp: SystemInstant,
     ) -> RecorderSampleFrame {
-        RecorderSampleFrame {
+        RecorderSampleFrame::for_test(
             timestamp,
-            balance_current: self.all_data_payloads.balance_current(),
-            balance_pitch: self.all_data_payloads.balance_pitch(),
-            pitch: self.all_data_payloads.pitch(),
-            imu_elapsed: self.test_imu.imu_frequency.elapsed(),
-            imu_frequency: self.test_imu.imu_frequency.frequency(),
-            latency_excess_ms: self.test_imu.latency_tracker.excess_ms(),
-        }
+            &imu_callback::ImuToMainTelemetry {
+                balance_current: self.all_data_payloads.balance_current(),
+                balance_pitch: self.all_data_payloads.balance_pitch(),
+                pitch: self.all_data_payloads.pitch(),
+                imu_elapsed: self.test_imu.imu_frequency.elapsed(),
+                imu_frequency: self.test_imu.imu_frequency.frequency(),
+                latency_excess_ms: self.test_imu.latency_tracker.excess_ms(),
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn bms_sample_for_test(&self) -> BmsSample {
@@ -282,7 +289,7 @@ impl FloatOutBoyPackageState {
         let applied = self.test_imu.motor_control.apply(
             motor,
             run_state,
-            self.smoothed_motor_erpm,
+            self.motor_kinematics.motion.smoothed_abs_erpm(),
             system_time_ticks,
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
@@ -300,16 +307,18 @@ impl FloatOutBoyPackageState {
         sampled_at: vescpkg_rs::HighResInstant,
         clock: vescpkg_rs::FirmwareClock,
         motor: FirmwareMotorOutput,
-    ) -> Option<(SystemInstant, RecorderSampleFrame)> {
+    ) {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let (accepted, now, frame) = self
-            .test_imu
-            .handle_callback_sample(sample, imu_ready, attitude, sampled_at, clock, motor);
-        if let Some(sample) = frame.published() {
-            self.ingest_imu_telemetry(sample);
+        if let Some(accepted) = self.test_imu.handle_callback_sample(
+            sample,
+            imu_ready,
+            attitude,
+            sampled_at,
+            (clock, motor),
+        ) {
+            self.ingest_imu_telemetry(accepted.published_for_test());
         }
-        accepted.then(|| (now, RecorderSampleFrame::from_imu(now, &frame)))
     }
 
     pub(crate) fn handle_imu_control_sample(
@@ -322,10 +331,6 @@ impl FloatOutBoyPackageState {
         self.handle_imu_control_sample_with_inputs(sample, imu.pitch(), imu.roll(), motor, now);
     }
 
-    pub(super) fn balance_loop(&self) -> LoopState {
-        self.test_imu.balance_loop()
-    }
-
     pub(in crate::package) fn handle_imu_control_sample_with_inputs(
         &mut self,
         sample: ImuReadSample,
@@ -336,9 +341,9 @@ impl FloatOutBoyPackageState {
     ) {
         let control = self.main_to_imu_control();
         self.test_imu.apply_control(&control);
-        let mut frame = imu_callback::ImuToMainTelemetry::default();
-        self.test_imu
-            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now, &mut frame);
+        let frame = self
+            .test_imu
+            .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now);
         if let Some(sample) = frame.published() {
             self.ingest_imu_telemetry(sample);
         }
@@ -352,11 +357,10 @@ impl FloatOutBoyPackageState {
         self.test_imu = core;
     }
 
-    pub(crate) fn set_balance_filter_for_test(&mut self, balance_filter: BalanceFilter) {
-        self.update_imu_events(|events| {
-            events.filter_init_orientation = balance_filter.orientation();
-            events.filter_init_epoch = events.filter_init_epoch.wrapping_add(1);
-        });
+    pub(crate) fn set_balance_filter_for_test(
+        &mut self,
+        balance_filter: crate::balance::BalanceFilter,
+    ) {
         self.all_data_payloads.balance_pitch = balance_filter.pitch();
         self.test_imu.balance_filter = balance_filter;
     }
@@ -474,7 +478,7 @@ impl FloatOutBoyPackageState {
         ride_transition::refresh(
             self,
             &snapshot,
-            &ImuRuntimeSnapshot::sample(imu),
+            &ImuRuntimeSnapshot::sample(imu, self.all_data_payloads.ride_state().run_state()),
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         )

@@ -1,6 +1,6 @@
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedRenderer, FloatOutBoyLedUpdate,
-    FloatOutBoyLedsConfig,
+    FloatOutBoyLedsConfig, LedRunState,
 };
 #[cfg(test)]
 use vescpkg_rs::FirmwareMotorTelemetry;
@@ -9,6 +9,13 @@ use vescpkg_rs::{SystemInstant, TickDuration, VescSeconds};
 use super::FloatOutBoyPackageState;
 
 mod driver;
+
+/// Applies only to the tick in which the driver is opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum LedFramePhase {
+    Latch,
+    Draw,
+}
 
 use driver::FloatOutBoyInternalLedDriver;
 
@@ -193,10 +200,6 @@ impl FloatOutBoyInternalLedOwner {
         &mut self.config
     }
 
-    pub(in crate::package) fn needs_frame(&self) -> bool {
-        self.driver.has_strip() && self.renderer.needs_frame(&self.config)
-    }
-
     /// Open a replacement driver using the already-decoded `self.config` and `hardware`.
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn open_with_hardware(
@@ -218,31 +221,29 @@ impl FloatOutBoyInternalLedOwner {
     pub(in crate::package) fn render_step(
         &mut self,
         confirmation: Option<SystemInstant>,
-        input: Option<&FloatOutBoyLedUpdate>,
-        current_time: f32,
-        just_opened: bool,
+        phase: LedFramePhase,
+        read: impl FnOnce() -> Option<(FloatOutBoyLedUpdate<LedRunState>, VescSeconds)>,
     ) {
         #[cfg(test)]
         {
             self.last_step_painted = false;
         }
-        if !self.driver.has_strip() {
-            return;
-        }
-        if let Some(timestamp) = confirmation {
-            self.renderer
-                .force_confirmation(timestamp.since_wrap().as_vesc_seconds());
-        }
-        // Wait one worker tick after opening so the initial off frame latches.
-        if self
-            .renderer
-            .update(&self.config, input, VescSeconds::from_seconds(current_time))
-            && !just_opened
-            && self.driver.render(&self.renderer)
-        {
-            #[cfg(test)]
+        if let Some(active_strip) = self.driver.active_strip() {
+            let renderer = &mut self.renderer;
+            if let Some(timestamp) = confirmation {
+                renderer.force_confirmation(timestamp.since_wrap().as_vesc_seconds());
+            }
+            if renderer.needs_frame(&self.config)
+                && let Some((input, now)) = read()
             {
-                self.last_step_painted = true;
+                renderer.update_active(&self.config, &input, now);
+                // The initial off frame must latch before the first draw.
+                if phase == LedFramePhase::Draw && active_strip.render(renderer) {
+                    #[cfg(test)]
+                    {
+                        self.last_step_painted = true;
+                    }
+                }
             }
         }
     }
@@ -280,9 +281,11 @@ impl FloatOutBoyInternalLedOwner {
                 configuration.as_ref().is_some_and(|(_, c)| c.on)
             }
             LedCommand::UpdateConfig(next) => {
-                self.driver.has_strip() && self.renderer.needs_frame(next)
+                self.driver.is_operational() && self.renderer.needs_frame(next)
             }
-            LedCommand::None => self.needs_frame(),
+            LedCommand::None => {
+                self.driver.is_operational() && self.renderer.needs_frame(&self.config)
+            }
         }
     }
 
@@ -328,9 +331,16 @@ impl FloatOutBoyInternalLedOwner {
             });
             self.render_step(
                 snapshot.confirmation,
-                input.as_ref(),
-                current_time,
-                just_opened,
+                if just_opened {
+                    LedFramePhase::Latch
+                } else {
+                    LedFramePhase::Draw
+                },
+                || {
+                    input
+                        .and_then(FloatOutBoyLedUpdate::active)
+                        .map(|frame| (frame, VescSeconds::from_seconds(current_time)))
+                },
             );
         }
 
@@ -395,14 +405,16 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn prepare_aux_led_state(
         &mut self,
-        system_time_ticks: Option<SystemInstant>,
+        now: SystemInstant,
     ) -> crate::package::threads::AuxLedState {
-        if let Some(timestamp) =
-            system_time_ticks.and_then(|now| self.internal_leds.take_confirmation(now))
-        {
+        if let Some(timestamp) = self.internal_leds.take_confirmation(now) {
             self.main_to_aux_confirm_seq = self.main_to_aux_confirm_seq.wrapping_add(1);
             self.main_to_aux_confirm_ticks = timestamp.as_ticks();
         }
+        self.aux_led_state()
+    }
+
+    pub(super) fn aux_led_state(&mut self) -> crate::package::threads::AuxLedState {
         match core::mem::take(&mut self.internal_leds.pending_update) {
             PendingLedUpdate::Refresh => {
                 // The active configuration has already passed the wire parser.

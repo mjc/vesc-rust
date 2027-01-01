@@ -1,17 +1,19 @@
 use super::state::{AppDataChannelPerms, FloatOutBoyStartTokens, MainWorkerSeed};
 use super::{FloatOutBoyAppData, FloatOutBoyImuRead, FloatOutBoyShared};
+use crate::balance::BalanceFilter;
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_SIGNATURE_BYTES};
 use vescpkg_rs::{EepromWordOffset, FirmwareEffects, PackageStartContext, PayloadInit};
 
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn init_shared_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
+    pitch: vescpkg_rs::Angle,
 ) -> (
     FloatOutBoyStartTokens,
     super::imu_callback::ImuChannelPerms,
     AppDataChannelPerms,
 ) {
-    let (init, tokens, imu_perms, app_perms) = FloatOutBoyShared::init_in_place();
+    let (init, tokens, imu_perms, app_perms) = FloatOutBoyShared::init_in_place(pitch);
     payload.init_shared_in_place(init);
     (tokens, imu_perms, app_perms)
 }
@@ -20,8 +22,9 @@ fn init_shared_slot(
 fn init_imu_slot(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
     perms: super::imu_callback::ImuChannelPerms,
+    filter: BalanceFilter,
 ) {
-    payload.init_imu_in_place(FloatOutBoyImuRead::init_in_place(perms));
+    payload.init_imu_in_place(FloatOutBoyImuRead::init_in_place(perms, filter));
 }
 
 fn init_app_data_slot(
@@ -39,10 +42,12 @@ fn init_app_data_slot(
 /// keeps `FloatOutBoyPackageState` off the startup call stack.
 pub fn init_float_out_boy_payload(
     payload: &mut PayloadInit<'_, crate::FloatOutBoyPackage>,
-    _io: &mut FirmwareEffects,
+    io: &mut FirmwareEffects,
 ) -> FloatOutBoyStartTokens {
-    let (tokens, imu_perms, app_perms) = init_shared_slot(payload);
-    init_imu_slot(payload, imu_perms);
+    // Seed both owners from one firmware reading before either can run.
+    let filter = BalanceFilter::from_orientation(io.firmware().imu().orientation());
+    let (tokens, imu_perms, app_perms) = init_shared_slot(payload, filter.pitch());
+    init_imu_slot(payload, imu_perms, filter);
     init_app_data_slot(payload, app_perms);
     tokens
 }

@@ -472,9 +472,9 @@ impl RideModifierState {
         let direction = motor_direction(input.motor_erpm, input.filtered_torque);
         self.update_nose(config, input.motor_erpm, elapsed);
         self.update_turn(balance, input.motor_erpm, elapsed);
-        self.update_torque(balance, input, direction, elapsed);
+        self.update_torque(balance, input, elapsed);
         self.update_atr(balance, input, direction, elapsed, frequency);
-        self.update_brake(balance, input, direction, elapsed);
+        self.update_brake(balance, input, elapsed);
     }
 
     fn wind_down_for_wheelslip(&mut self) {
@@ -542,7 +542,6 @@ impl RideModifierState {
         &mut self,
         config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        _direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         self.torque.update(
@@ -638,7 +637,6 @@ impl RideModifierState {
         &mut self,
         config: crate::config::FloatOutBoyBalanceView<'_>,
         input: &RideModifierInput,
-        _direction: ModifierDirection,
         elapsed: VescSeconds,
     ) {
         let strength = config.brake_tilt_strength().value();

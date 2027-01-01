@@ -13,8 +13,8 @@ pub(super) fn drain_pending_config_mailbox(
     state: &mut FloatOutBoyPackageState,
     now: SystemInstant,
 ) {
-    let _ = shared.pending_config.with_unapplied(|seq, image| {
-        state.accept_pending_config(seq, image, now);
+    let _ = shared.pending_config.with_unapplied(|ack, image| {
+        state.accept_pending_config(ack, image, now);
     });
 }
 
@@ -38,29 +38,33 @@ fn drain_aux_events_queue(
     shared
         .aux_motor_config
         .consume(main_rx, |config| state.ingest_motor_config(*config));
-    for _ in 0..shared.aux_events.capacity() {
-        let Some(event) = shared.aux_events.pop(main_rx) else {
-            break;
-        };
-        state.ingest_aux_event(event);
+    let events = (0..shared.aux_events.capacity()).map_while(|_| shared.aux_events.pop(main_rx));
+    for event in events {
+        state.finish_internal_led_step(event);
     }
 }
 
 /// An ordered generation is retired even when Main rejects the ride-time edit.
-struct DueTune<'a> {
-    wire: &'a [u8],
-    len: u8,
+enum DueTune<'a> {
+    Valid(&'a [u8]),
+    Invalid,
 }
 
 impl<'a> DueTune<'a> {
     fn at_order(bytes: &'a [u8], order: u8) -> Option<Self> {
         let (wire, &[len, edits]) = bytes.split_last_chunk::<2>()?;
-        (edits == order).then_some(Self { wire, len })
+        (edits == order).then(|| match wire.get(..usize::from(len)) {
+            Some(payload) => Self::Valid(payload),
+            None => Self::Invalid,
+        })
     }
 
     fn consume(self, state: &mut FloatOutBoyPackageState, now: SystemInstant) {
-        if let Some(payload) = self.wire.get(..usize::from(self.len)) {
-            state.apply_tune_config(TuneCommand::Runtime(payload), now);
+        match self {
+            Self::Valid(payload) => {
+                state.apply_tune_config(TuneCommand::Runtime(payload), now);
+            }
+            Self::Invalid => {}
         }
     }
 }
@@ -134,8 +138,8 @@ fn drain_main_cmd_queue(
             }
             MainCommand::Remote(value) => state.handle_remote_command(now, value),
             MainCommand::AlertsClearFatal => state.clear_fatal_alert(),
-            MainCommand::LightsControl { mask, value, seq } => {
-                state.apply_lights_control_command(mask, value, seq);
+            MainCommand::LightsControl { update, seq } => {
+                state.apply_lights_control_command(update, seq);
             }
         }
     }

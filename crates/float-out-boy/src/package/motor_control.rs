@@ -4,7 +4,6 @@
 //! `src/motor_control.c`; the package retains ownership of its run-state mapping
 //! and configured parking-brake/current values.
 
-use crate::protocol::FloatOutBoyRunState;
 use core::num::{NonZeroU8, NonZeroU16};
 use vescpkg_rs::{BrakeCurrent, DutyCycle, FirmwareMotorOutput, MotorCurrent, WireByte};
 use vescpkg_rs::{
@@ -122,22 +121,21 @@ impl IdleBrakeState {
 
     fn update_parking_brake(
         &mut self,
-        run_state: FloatOutBoyRunState,
+        balancing: bool,
         abs_erpm: Rpm,
         parking_brake_mode: ParkingBrakeMode,
     ) {
         match parking_brake_mode.policy() {
             Some(ParkingBrakePolicy::Always) => self.parking_brake_active = true,
             Some(ParkingBrakePolicy::Idle)
-                if run_state != FloatOutBoyRunState::Running
-                    && abs_erpm < Rpm::from_revolutions_per_minute(50.0) =>
+                if !balancing && abs_erpm < Rpm::from_revolutions_per_minute(50.0) =>
             {
                 self.parking_brake_active = true;
             }
             Some(ParkingBrakePolicy::Never) => self.parking_brake_active = false,
             // Unknown policies preserve the existing latch while idle.
             Some(ParkingBrakePolicy::Idle) | None => {
-                if run_state == FloatOutBoyRunState::Running {
+                if balancing {
                     self.parking_brake_active = false;
                 }
             }
@@ -149,12 +147,11 @@ impl IdleBrakeState {
         &mut self,
         motor: FirmwareMotorOutput,
         abs_erpm: Rpm,
-        run_state: FloatOutBoyRunState,
         parking_brake_mode: ParkingBrakeMode,
         brake_current: BrakeCurrent,
         system_time_ticks: SystemInstant,
     ) -> bool {
-        self.update_parking_brake(run_state, abs_erpm, parking_brake_mode);
+        self.update_parking_brake(false, abs_erpm, parking_brake_mode);
         motor.reset_timeout();
         if abs_erpm > ERPM_MOVING_THRESHOLD {
             self.brake_timer_ticks = system_time_ticks;
@@ -172,44 +169,18 @@ impl IdleBrakeState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::package) enum DriveSource {
+    Remote,
+    Balance,
+}
+
 /// Explicit motor output authority for one IMU control tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) enum MotorCommand {
     Disabled,
-    IdleBrake {
-        run_state: FloatOutBoyRunState,
-        parking_brake_mode: ParkingBrakeMode,
-        brake_current: BrakeCurrent,
-    },
-    Drive {
-        run_state: FloatOutBoyRunState,
-        parking_brake_mode: ParkingBrakeMode,
-        current: MotorCurrent,
-    },
-}
-
-impl MotorCommand {
-    #[must_use]
-    pub(in crate::package) const fn from_request(
-        run_state: FloatOutBoyRunState,
-        parking_brake_mode: ParkingBrakeMode,
-        brake_current: MotorCurrent,
-        requested_current: Option<MotorCurrent>,
-    ) -> Self {
-        match (run_state, requested_current) {
-            (FloatOutBoyRunState::Disabled, _) => Self::Disabled,
-            (_, Some(current)) => Self::Drive {
-                run_state,
-                parking_brake_mode,
-                current,
-            },
-            (_, None) => Self::IdleBrake {
-                run_state,
-                parking_brake_mode,
-                brake_current: BrakeCurrent::new(brake_current.current()),
-            },
-        }
-    }
+    IdleBrake(BrakeCurrent),
+    Drive(DriveSource, MotorCurrent),
 }
 
 /// Allocation-free Float Out Boy motor-control state.
@@ -254,12 +225,12 @@ impl ToneWave {
 }
 
 impl ToneState {
-    fn next_current(&mut self, base: Option<MotorCurrent>) -> Option<MotorCurrent> {
+    fn next_current(&mut self, base: MotorCurrent) -> Option<MotorCurrent> {
         let wave = match self {
             Self::Silent => return None,
             Self::Continuous { wave } | Self::Click { wave, .. } => wave,
         };
-        let requested = base.map_or(Current::ZERO, MotorCurrent::current);
+        let requested = base.current();
         let intensity = wave.intensity.current();
         let transitioned = wave.advance();
         let mut high = wave.high;
@@ -374,45 +345,35 @@ impl MotorControl {
         &mut self,
         motor: FirmwareMotorOutput,
         command: MotorCommand,
+        parking_brake_mode: ParkingBrakeMode,
         abs_erpm: Rpm,
         system_time_ticks: SystemInstant,
     ) -> bool {
-        let (run_state, parking_brake_mode, final_current) = match command {
+        let was_disabled = core::mem::take(&mut self.disabled);
+        let (balancing, final_current) = match command {
             MotorCommand::Disabled => {
-                return !core::mem::replace(&mut self.disabled, true)
-                    && emit_current(motor, FiniteCurrent::ZERO);
+                self.disabled = true;
+                return !was_disabled && emit_current(motor, FiniteCurrent::ZERO);
             }
-            MotorCommand::Drive {
-                run_state,
-                parking_brake_mode,
-                current,
-            } => {
-                self.disabled = false;
-                let final_current = self.tone.next_current(Some(current)).unwrap_or(current);
-                (run_state, parking_brake_mode, final_current)
-            }
-            MotorCommand::IdleBrake {
-                run_state,
-                parking_brake_mode,
-                brake_current,
-            } => {
-                self.disabled = false;
-                let Some(tone_current) = self.tone.next_current(None) else {
+            MotorCommand::Drive(source, current) => (
+                source == DriveSource::Balance,
+                self.tone.next_current(current).unwrap_or(current),
+            ),
+            MotorCommand::IdleBrake(brake_current) => {
+                let Some(tone_current) = self.tone.next_current(MotorCurrent::ZERO) else {
                     return self.idle_brake.apply(
                         motor,
                         abs_erpm,
-                        run_state,
                         parking_brake_mode,
                         brake_current,
                         system_time_ticks,
                     );
                 };
-                (run_state, parking_brake_mode, tone_current)
+                (false, tone_current)
             }
         };
-
         self.idle_brake
-            .update_parking_brake(run_state, abs_erpm, parking_brake_mode);
+            .update_parking_brake(balancing, abs_erpm, parking_brake_mode);
         motor.reset_timeout();
         if let Some(current) = FiniteCurrent::try_new(final_current) {
             motor.set_current_off_delay(CURRENT_OFF_DELAY).is_ok() && emit_current(motor, current)

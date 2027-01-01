@@ -18,49 +18,36 @@ pub(in crate::package) struct ChargingStateCommand {
 }
 
 pub(super) fn handle_command(payloads: &mut RideData, command: ChargingStateCommand) -> bool {
-    // Float Out Boy v1.2.1 routes COMMAND_CHARGING_STATE at `third_party/float-out-boy/src/main.c:2267-2269`;
-    // the command ID is defined in `third_party/float-out-boy/src/charging.h:25`.
-    if command.charging != 0 && payloads.ride_state().run_state() == FloatOutBoyRunState::Running {
-        return false;
+    match (command.charging, payloads.ride_state().run_state()) {
+        (0, _) => disconnect(payloads),
+        (_, FloatOutBoyRunState::Running) => return false,
+        _ => {
+            payloads.ride_state = payloads
+                .ride_state()
+                .with_charging(FloatOutBoyChargingState::Charging);
+            payloads.charging_voltage =
+                BatteryVoltage::new(Voltage::from_volts(command.voltage_volts));
+            payloads.charging_current =
+                BatteryCurrent::new(Current::from_amps(command.current_amps));
+        }
     }
-
-    apply_reading(
-        payloads,
-        (command.charging != 0).then(|| {
-            (
-                BatteryVoltage::new(Voltage::from_volts(command.voltage_volts)),
-                BatteryCurrent::new(Current::from_amps(command.current_amps)),
-            )
-        }),
-    );
     true
 }
 
-fn apply_reading(payloads: &mut RideData, reading: Option<(BatteryVoltage, BatteryCurrent)>) {
-    let ride_state = payloads.ride_state().with_charging(match reading {
-        Some(_) => FloatOutBoyChargingState::Charging,
-        None => FloatOutBoyChargingState::NotCharging,
-    });
-    payloads.ride_state = ride_state;
-    let (voltage, current) = reading.unwrap_or((
-        BatteryVoltage::new(Voltage::ZERO),
-        BatteryCurrent::new(Current::ZERO),
-    ));
-    payloads.charging_current = current;
-    payloads.charging_voltage = voltage;
+fn disconnect(payloads: &mut RideData) {
+    payloads.ride_state = payloads
+        .ride_state()
+        .with_charging(FloatOutBoyChargingState::NotCharging);
+    payloads.charging_voltage = BatteryVoltage::new(Voltage::ZERO);
+    payloads.charging_current = BatteryCurrent::new(Current::ZERO);
 }
 
 pub(super) fn timeout(payloads: &mut RideData, now: SystemInstant, last_update: SystemInstant) {
-    let ride_state = payloads.ride_state();
-    match ride_state.charging() {
-        FloatOutBoyChargingState::NotCharging => return,
-        FloatOutBoyChargingState::Charging => {}
+    if payloads.ride_state().charging() == FloatOutBoyChargingState::Charging
+        && now.wrapping_duration_since(last_update) > TickDuration::saturating_from_secs(5)
+    {
+        disconnect(payloads);
     }
-    if now.wrapping_duration_since(last_update) <= TickDuration::saturating_from_secs(5) {
-        return;
-    }
-
-    apply_reading(payloads, None);
 }
 
 #[cfg(test)]

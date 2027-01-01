@@ -33,6 +33,27 @@ fn configure_ready_darkride_imu(firmware: &FirmwareTest) {
 }
 
 #[test]
+fn darkride_ready_cannot_engage_until_imu_recovery_settles() {
+    let fw = FirmwareTest::new();
+    configure_ready_darkride_imu(&fw);
+    let mut state = FloatOutBoyPackageState::new(ready_darkride_payloads());
+    state.initialize_imu_timeout(SystemInstant::from_ticks(10_000));
+    // Keep samples fresh and isolate the strict 200 ms recovery threshold.
+    for (at, expected) in [
+        (12_000, FloatOutBoyRunState::Ready),
+        (12_001, FloatOutBoyRunState::Running),
+    ] {
+        state
+            .imu_timeout
+            .record_sample(SystemInstant::from_ticks(at));
+        tick(&mut state, &fw, at);
+        let ride = state.all_data_payloads().ride_state();
+        assert_eq!(ride.darkride(), FloatOutBoyDarkRideState::Active);
+        assert_eq!(ride.run_state(), expected);
+    }
+}
+
+#[test]
 fn app_data_ready_darkride_engages_on_both_sides_of_roll_grace_boundary_like_float_out_boy() {
     let telemetry = FirmwareTest::new();
     configure_ready_darkride_imu(&telemetry);
@@ -138,9 +159,8 @@ fn ready_darkride_engagement_rejects_nan_balance_pitch() {
     let payloads = ready_darkride_payloads();
     let disengage_ticks = SystemInstant::from_ticks(0);
     let now = SystemInstant::from_ticks(1_000);
-    assert!(!super::darkride::DarkRide::can_engage_ready(
+    assert!(!super::darkride::DarkRide::ready_angles_allow_engagement(
         payloads.ride_state(),
-        true,
         Angle::from_degrees(f32::NAN),
         Angle::from_degrees(5.0),
         Angle::from_degrees(180.0),
@@ -148,9 +168,8 @@ fn ready_darkride_engagement_rejects_nan_balance_pitch() {
         disengage_ticks,
         now,
     ));
-    assert!(super::darkride::DarkRide::can_engage_ready(
+    assert!(super::darkride::DarkRide::ready_angles_allow_engagement(
         payloads.ride_state(),
-        true,
         Angle::ZERO,
         Angle::from_degrees(5.0),
         Angle::from_degrees(180.0),

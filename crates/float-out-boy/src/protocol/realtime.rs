@@ -10,8 +10,8 @@ use super::{
 use crate::package::RideData;
 use vesc_protocol::buffer::{BeWriter, CursorError, flag_if};
 use vescpkg_rs::{
-    Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, MosfetTemperature,
-    MotorCurrent, MotorTemperature, SampleRate, SignedRatio, SystemInstant, VescSeconds,
+    Angle, BatteryCurrent, DirectionalMotorCurrent, FirmwareFaultWireCode, GnssSnapshot,
+    MotorCurrent, SampleRate, SignedRatio, SystemInstant, VescSeconds,
 };
 
 /// Numeric width selected by command 33 control bit zero.
@@ -44,17 +44,14 @@ impl FloatOutBoyRealtimeSelectedRequest {
     /// A partial second mask is ignored; all four bytes must be present.
     #[must_use]
     pub fn parse(payload: &[u8]) -> Option<Self> {
-        let [flags, a, b, c, d, rest @ ..] = payload else {
-            return None;
-        };
+        let (flags, bytes) = payload.split_first()?;
+        let (mask1, rest) = bytes.split_first_chunk()?;
         let mask2 = rest
             .first_chunk::<4>()
             .map_or(0, |bytes| u32::from_be_bytes(*bytes));
         Some(Self(refloat_protocol::RealtimeRequest {
             control_flags: refloat_protocol::RtControlFlags::from_bits_retain(*flags),
-            mask1: refloat_protocol::RtMask1::from_bits_retain(u32::from_be_bytes([
-                *a, *b, *c, *d,
-            ])),
+            mask1: refloat_protocol::RtMask1::from_bits_retain(u32::from_be_bytes(*mask1)),
             mask2: refloat_protocol::RtMask2::from_bits_retain(mask2),
         }))
     }
@@ -96,11 +93,43 @@ impl FloatOutBoyRealtimeSelectedRequest {
     pub const fn selects_gnss(self) -> bool {
         self.0.mask2.bits() & GNSS_FIELDS_MASK2 != 0
     }
+
+    pub(crate) fn with_gnss(
+        self,
+        read: impl FnOnce() -> Option<GnssSnapshot>,
+    ) -> Option<FloatOutBoyRealtimeSelectedData> {
+        let gnss = if self.selects_gnss() {
+            Some(read()?)
+        } else {
+            None
+        };
+        Some(FloatOutBoyRealtimeSelectedData {
+            request: self,
+            gnss,
+        })
+    }
+}
+
+/// A command 33 request paired with the GNSS sample required by its mask.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatOutBoyRealtimeSelectedData {
+    request: FloatOutBoyRealtimeSelectedRequest,
+    gnss: Option<GnssSnapshot>,
+}
+
+impl FloatOutBoyRealtimeSelectedData {
+    pub(crate) const fn request(&self) -> FloatOutBoyRealtimeSelectedRequest {
+        self.request
+    }
+
+    pub(crate) fn gnss(&self) -> Option<&GnssSnapshot> {
+        self.gnss.as_ref()
+    }
 }
 
 macro_rules! realtime_data_items {
     (
-        project($payloads:ident, $live:ident);
+        project($payloads:ident, $live:ident, $telemetry:ident);
         always { $( $always:ident => $always_id:literal => $always_value:expr, )+ }
         runtime { $( $runtime:ident => $runtime_id:literal => $runtime_value:expr, )+ }
         recorded { $( $recorded:ident, )+ }
@@ -119,6 +148,13 @@ macro_rules! realtime_data_items {
         /// Realtime-data items appended while running, in source order.
         pub const FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS: [FloatOutBoyRealtimeDataItem; 11] =
             [$(FloatOutBoyRealtimeDataItem::$runtime,)+];
+
+        // Command 31 sends a prefix of this list, ending before the runtime
+        // fields when idle. The item IDs and values share one declaration.
+        pub(super) const INTERNAL_ITEMS: &[FloatOutBoyRealtimeDataItem] = &[
+            $(FloatOutBoyRealtimeDataItem::$always,)+
+            $(FloatOutBoyRealtimeDataItem::$runtime,)+
+        ];
 
         /// Realtime-data items captured by the data recorder, in source order.
         pub const FLOAT_OUT_BOY_REALTIME_RECORDED_ITEMS: [FloatOutBoyRealtimeDataItem; 14] =
@@ -190,7 +226,8 @@ macro_rules! realtime_data_items {
         pub fn realtime_value(
             $payloads: &RideData,
             item: FloatOutBoyRealtimeDataItem,
-            $live: FloatOutBoyRealtimeLiveValues,
+            $live: &FloatOutBoyRealtimeLiveValues,
+            $telemetry: vescpkg_rs::FirmwareMotorTelemetry,
         ) -> f32 {
             match item {
                 $(FloatOutBoyRealtimeDataItem::$always => $always_value,)+
@@ -205,7 +242,7 @@ macro_rules! realtime_data_items {
 // Projections mirror `cmd_realtime_data` at `third_party/float-out-boy/src/main.c:1943-1948`;
 // motor speed stays in the km/h expected by the VESC Tool consumer.
 realtime_data_items! {
-    project(payloads, live);
+    project(payloads, live, telemetry);
     always {
         ControlDt => "control.dt" => live.control_period().as_seconds() * 1000.0,
         ControlFrequency => "control.freq" => live.control_frequency().as_hertz(),
@@ -216,10 +253,10 @@ realtime_data_items! {
         MotorDirectionalCurrent => "dir_current" => payloads.directional_motor_current().current().as_amps(),
         MotorFilteredCurrent => "filt_current" => payloads.filtered_motor_current().current().as_amps(),
         MotorDutyCycle => "duty_cycle" => payloads.duty_cycle().ratio().as_ratio(),
-        MotorBatteryVoltage => "batt_voltage" => payloads.motor_battery_voltage().voltage().as_volts(),
+        MotorBatteryVoltage => "batt_voltage" => telemetry.input_voltage().voltage().as_volts(),
         MotorBatteryCurrent => "batt_current" => payloads.battery_current().current().as_amps(),
-        MotorMosfetTemperature => "mosfet_temp" => live.temperatures().mosfet().temperature().as_degrees_celsius(),
-        MotorTemperature => "motor_temp" => live.temperatures().motor().temperature().as_degrees_celsius(),
+        MotorMosfetTemperature => "mosfet_temp" => telemetry.mosfet_temperature().temperature().as_degrees_celsius(),
+        MotorTemperature => "motor_temp" => telemetry.motor_temperature().temperature().as_degrees_celsius(),
         ImuPitch => "pitch" => payloads.pitch().as_degrees(),
         ImuBalancePitch => "balance_pitch" => payloads.balance_pitch().as_degrees(),
         ImuRoll => "roll" => payloads.roll().as_degrees(),
@@ -268,12 +305,6 @@ vescpkg_rs::typed_field_groups! {
         filtered: DirectionalMotorCurrent => filtered,
         battery: BatteryCurrent => battery,
     }
-    /// Float Out Boy realtime motor-temperature values that are always sent.
-    #[derive(Default)]
-    pub struct FloatOutBoyRealtimeMotorTemperatures {
-        mosfet: MosfetTemperature => mosfet => with_mosfet,
-        motor: MotorTemperature => motor => with_motor,
-    }
     /// Float Out Boy runtime setpoint values sent only while running.
     #[derive(Default)]
     pub struct FloatOutBoyRealtimeRuntimeSetpoints {
@@ -284,17 +315,16 @@ vescpkg_rs::typed_field_groups! {
         turn_tilt: Angle => turn_tilt,
         remote: Angle => remote,
     }
-    /// Live values outside the cached all-data payload.
+    /// Ride and IMU values shared by the two realtime formats.
     #[derive(Default)]
     pub struct FloatOutBoyRealtimeLiveValues {
         control_period: VescSeconds => control_period,
-        control_frequency: SampleRate => control_frequency => with_control_frequency,
+        control_frequency: SampleRate => control_frequency,
         control_latency: f32 => control_latency,
-        remote_input: SignedRatio => remote_input => with_remote_input,
+        remote_input: SignedRatio => remote_input,
         atr_accel_diff: f32 => atr_accel_diff,
         atr_speed_boost: f32 => atr_speed_boost,
         atr_transition_boost: f32 => atr_transition_boost,
-        temperatures: FloatOutBoyRealtimeMotorTemperatures => temperatures => with_temperatures,
     }
     /// Float Out Boy realtime tail fields appended after conditional payload values.
     ///
@@ -374,13 +404,15 @@ impl FloatOutBoyRealtimeDataHeader {
     /// Return the Float Out Boy `v1.2.1` realtime data mask byte.
     #[must_use]
     pub const fn data_mask_compat(self) -> u8 {
-        flag_if(
-            matches!(self.ride_state.run_state(), RunState::Running),
-            0x1,
-        ) | flag_if(
-            matches!(self.ride_state.charging(), ChargingState::Charging),
-            0x2,
-        ) | 0x4
+        flag_if(self.running(), 0x1) | flag_if(self.charging(), 0x2) | 0x4
+    }
+
+    pub(super) const fn running(self) -> bool {
+        matches!(self.ride_state.run_state(), RunState::Running)
+    }
+
+    pub(super) const fn charging(self) -> bool {
+        matches!(self.ride_state.charging(), ChargingState::Charging)
     }
 
     /// Return the cutoff internal-realtime extra-flags byte.

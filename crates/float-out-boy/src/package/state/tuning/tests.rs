@@ -1,6 +1,6 @@
 use super::{
-    FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET, TuneCommand,
-    edit_booster_tune, edit_full_res_runtime_tune,
+    FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET, RuntimeTune,
+    TuneCommand, edit_booster_tune, edit_full_res_runtime_tune,
 };
 use crate::config::FloatOutBoyConfig;
 use vescpkg_rs::{Angle, Current, MotorCurrent};
@@ -26,6 +26,33 @@ fn full_res_payload(words: [u16; 34]) -> [u8; FULL_RES_RUNTIME_TUNE_LEN] {
         payload[offset..offset + 2].copy_from_slice(&word.to_be_bytes());
     }
     payload
+}
+
+#[test]
+fn runtime_tune_borrows_only_complete_legacy_prefixes() {
+    for (len, primary, torque, brake, extended, smoothing, full_res) in [
+        (0, false, false, false, false, false, false),
+        (11, false, false, false, false, false, false),
+        (12, true, false, false, false, false, false),
+        (15, true, false, false, false, false, false),
+        (16, true, true, false, false, false, false),
+        (17, true, true, true, false, false, false),
+        (18, true, true, true, false, false, false),
+        (19, true, true, true, true, false, false),
+        (25, true, true, true, true, false, false),
+        (26, true, true, true, true, true, false),
+        (93, true, true, true, true, true, false),
+        (94, true, true, true, true, true, true),
+    ] {
+        let payload = [0_u8; 94];
+        let tune = RuntimeTune::new(&payload[..len]);
+        assert_eq!(tune.primary.is_some(), primary, "length {len}");
+        assert_eq!(tune.torque.is_some(), torque, "length {len}");
+        assert_eq!(tune.brake.is_some(), brake, "length {len}");
+        assert_eq!(tune.extended.is_some(), extended, "length {len}");
+        assert_eq!(tune.smoothing.is_some(), smoothing, "length {len}");
+        assert_eq!(tune.full_res.is_some(), full_res, "length {len}");
+    }
 }
 
 #[test]

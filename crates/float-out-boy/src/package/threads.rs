@@ -1,8 +1,8 @@
 //! Worker startup, stack budgets, and messages exchanged between Main and Aux.
 
+#[cfg(test)]
 use crate::package::state::InternalLedStepOutcome;
 use crate::package::state::{FloatOutBoyStartTokens, snapshot_motor_config};
-use vescpkg_rs::{SampleRate, SystemInstant};
 
 pub(in crate::package) mod aux_worker;
 mod main_inputs;
@@ -13,13 +13,6 @@ use main_worker::FloatOutBoyMainWorker;
 
 /// Zero-sized capability tag for the `Aux` -> `Main` event queue producer.
 pub(in crate::package) struct AuxEventProdTag;
-
-/// Discrete event pushed from `FloatOutBoyAuxWorker` to `FloatOutBoyMainWorker`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::package) enum AuxEvent {
-    ImuRate { rate: SampleRate, at: SystemInstant },
-    LedHardware(InternalLedStepOutcome),
-}
 
 /// LED commands and current limits published on change. Live currents come from the ride snapshot.
 ///
@@ -56,13 +49,11 @@ pub(crate) fn spawn_float_out_boy_threads(
     let firmware = ctx.firmware();
     let telemetry = firmware.telemetry();
     let settings = firmware.settings();
-    let orientation = firmware.imu().orientation();
     let shared = ctx.shared();
     let _ = shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
             state.motor_config = snapshot_motor_config(telemetry, settings);
-            state.initialize_balance_filter(orientation);
             shared.publish_initial(state, &mut tokens.main_seed.tx);
         });
     ctx.spawn_worker::<FloatOutBoyMainWorker, MAIN_WORKER_WORKING_AREA_BYTES>(

@@ -372,6 +372,9 @@ fn strip_frame_maps_logical_pixels_to_checked_physical_order() {
     assert!(set_logical_pixel(&mut frame, 0, red));
     assert!(set_logical_pixel(&mut frame, 2, blue));
     assert!(!set_logical_pixel(&mut frame, 3, red));
+    assert!(frame.physical_pixels(5, true).eq([blue, 0, red, 0, 0]));
+    assert!(frame.physical_pixels(2, true).eq([blue, 0]));
+    assert!(frame.physical_pixels(5, false).eq([red, 0, blue, 0, 0]));
     assert_eq!(frame.physical_pixel(0, true), blue);
     assert_eq!(frame.physical_pixel(1, true), 0);
     assert_eq!(frame.physical_pixel(2, true), red);
@@ -642,7 +645,10 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     };
 
     let mut footpads = FloatOutBoyLedStripFrame::new(5);
-    footpads.render_footpads_q8(256, 128, false, 256, 256);
+    footpads
+        .non_empty_strip()
+        .expect("nonempty test strip")
+        .render_footpads_q8(256, 128, false, 256, 256);
     assert_eq!(
         channels(&footpads),
         [
@@ -675,7 +681,10 @@ fn footpad_and_status_progress_pixels_match_refloat() {
     );
 
     let mut low_battery = FloatOutBoyLedStripFrame::new(5);
-    low_battery.render_battery_status(0.1, 0, false, 0.0, 256, 256);
+    low_battery
+        .non_empty_strip()
+        .expect("nonempty test strip")
+        .render_battery_status(0.1, 0, false, 0.0, 256, 256);
     assert_eq!(
         channels(&low_battery),
         [
@@ -741,7 +750,10 @@ fn disabled_and_confirmation_pixels_match_refloat() {
     );
 
     let mut confirmation = FloatOutBoyLedStripFrame::new(5);
-    confirmation.render_confirmation_q8(super::Q8_ONE, 0.5);
+    confirmation
+        .non_empty_strip()
+        .expect("nonempty test strip")
+        .render_confirmation_q8(super::Q8_ONE, 0.5);
     assert_eq!(
         channels(&confirmation),
         [
@@ -1778,12 +1790,17 @@ fn rainbow_cycle_keeps_advancing_past_25_5_seconds_and_rainbow_roll_wraps_hues()
 fn battery_status_colors_low_bar_red_up_to_configured_red_bar_percentage() {
     let mut low = FloatOutBoyLedStripFrame::new(10);
     // 20% battery on 10 LEDs -> ceil(2.0) = 2 <= red_count(2) -> COLOR_RED_BAR (0xff, 0x38, 0x28).
-    low.render_battery_status(0.20, 2, false, 0.0, 256, 256);
+    low.non_empty_strip()
+        .expect("nonempty test strip")
+        .render_battery_status(0.20, 2, false, 0.0, 256, 256);
     assert_eq!(low.pixels()[0], super::COLOR_RED_BAR);
 
     let mut normal = FloatOutBoyLedStripFrame::new(10);
     // 30% battery on 10 LEDs -> ceil(3.0) = 3 > red_count(2) -> grey battery color (0x90, 0x90, 0x90).
-    normal.render_battery_status(0.30, 2, false, 0.0, 256, 256);
+    normal
+        .non_empty_strip()
+        .expect("nonempty test strip")
+        .render_battery_status(0.30, 2, false, 0.0, 256, 256);
     assert_eq!(normal.pixels()[0], super::COLOR_BATTERY);
 }
 
@@ -2279,7 +2296,9 @@ mod proptests {
                 fade_q8,
             );
             frame.render_disabled_q8(fade_q8, time);
-            frame.render_confirmation_q8(fade_q8, progress);
+            if let Some(mut strip) = frame.non_empty_strip() {
+                strip.render_confirmation_q8(fade_q8, progress);
+            }
 
             let len = frame.len();
             prop_assert!(

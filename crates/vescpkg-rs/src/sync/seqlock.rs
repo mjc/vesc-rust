@@ -487,72 +487,77 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         let _ = self.write_ref_version(perm, &value);
     }
 
+    /// Try once to borrow a validated snapshot different from `known`.
+    ///
+    /// Unchanged or contended reads return `None` without calling `accept`.
+    /// The caller can commit the supplied version after accepting related inputs
+    /// or keep `known` to retry on a later call.
+    #[inline]
+    pub fn try_with_update<R>(
+        &self,
+        known: SeqlockVersion<Tag>,
+        accept: impl FnOnce(SeqlockVersion<Tag>, &T) -> R,
+    ) -> Option<R> {
+        let seq = self.core.begin_read()?;
+        if seq == known.0 {
+            return None;
+        }
+        let value = T::load_relaxed(&self.storage);
+        self.core
+            .commit_read(seq)
+            .then(|| accept(SeqlockVersion(seq, PhantomData), &value))
+    }
+
     /// Attempt a single wait-free read when the snapshot version changed.
     #[inline]
     #[must_use]
     pub fn try_read_if_updated(&self, cursor: &mut SeqlockVersion<Tag>) -> Option<T> {
-        let seq1 = self.core.begin_read()?;
-        if seq1 == cursor.0 {
-            return None;
-        }
-        let value = T::load_relaxed(&self.storage);
-        if self.core.commit_read(seq1) {
-            cursor.0 = seq1;
-            Some(value)
-        } else {
-            None
-        }
+        self.try_with_update(*cursor, |version, value| {
+            *cursor = version;
+            *value
+        })
     }
 
     /// Attempt a single wait-free read into `dst` when the snapshot changed.
     #[inline]
     #[must_use]
     pub fn try_read_into_if_updated(&self, cursor: &mut SeqlockVersion<Tag>, dst: &mut T) -> bool {
-        let Some(seq1) = self.core.begin_read() else {
-            return false;
-        };
-        if seq1 == cursor.0 {
-            return false;
+        self.try_with_update(*cursor, |version, value| {
+            *dst = *value;
+            *cursor = version;
+        })
+        .is_some()
+    }
+
+    /// Borrow the expected committed snapshot in one wait-free attempt.
+    /// A mismatch or overlapping write skips `accept` entirely.
+    #[inline]
+    pub fn try_with_at_version<R>(
+        &self,
+        expected: SeqlockVersion<Tag>,
+        accept: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let seq = self.core.begin_read()?;
+        if seq != expected.0 {
+            return None;
         }
         let value = T::load_relaxed(&self.storage);
-        if self.core.commit_read(seq1) {
-            *dst = value;
-            cursor.0 = seq1;
-            true
-        } else {
-            false
-        }
+        self.core.commit_read(seq).then(|| accept(&value))
     }
 
     /// Attempt a single wait-free read of the expected committed version.
     #[inline]
     #[must_use]
     pub fn try_read_at_version(&self, expected: SeqlockVersion<Tag>) -> Option<T> {
-        let seq1 = self.core.begin_read()?;
-        if seq1 != expected.0 {
-            return None;
-        }
-        let value = T::load_relaxed(&self.storage);
-        self.core.commit_read(seq1).then_some(value)
+        self.try_with_at_version(expected, |value| *value)
     }
 
     /// Attempt a single wait-free read of the expected committed version into `dst`.
     #[inline]
     #[must_use]
     pub fn try_read_into_at_version(&self, expected: SeqlockVersion<Tag>, dst: &mut T) -> bool {
-        let Some(seq1) = self.core.begin_read() else {
-            return false;
-        };
-        if seq1 != expected.0 {
-            return false;
-        }
-        let value = T::load_relaxed(&self.storage);
-        if self.core.commit_read(seq1) {
-            *dst = value;
-            true
-        } else {
-            false
-        }
+        self.try_with_at_version(expected, |value| *dst = *value)
+            .is_some()
     }
 
     /// Read a changed snapshot, retrying up to 8 times on overlapping writes.
@@ -634,7 +639,17 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
             .map(|(_, value)| value)
     }
 
-    #[inline]
+    // Keep the retry loop shared, but let each caller discard the version or
+    // the contention distinction without returning a nested Result on the stack.
+    #[cfg_attr(
+        target_arch = "arm",
+        allow(
+            clippy::inline_always,
+            reason = "inlining the result adapter removes a 52-byte out-of-line IMU snapshot wrapper on Cortex-M4"
+        ),
+        inline(always)
+    )]
+    #[cfg_attr(not(target_arch = "arm"), inline)]
     pub(super) fn read_snapshot<'a>(
         &self,
         known_seq: u32,
@@ -699,6 +714,18 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     pub fn read_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         Some(f(self.read_into_uninit(&mut MaybeUninit::uninit())?))
+    }
+
+    /// Borrow a snapshot and its matching version, retrying up to eight times.
+    /// Returns `None` on contention. A separate `version()` call could observe
+    /// a newer publication than the one passed to the reader.
+    #[must_use]
+    pub fn read_with_version<R>(&self, f: impl FnOnce(SeqlockVersion<Tag>, &T) -> R) -> Option<R> {
+        let mut scratch = MaybeUninit::uninit();
+        let (seq, value) = self
+            .read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), &mut scratch)
+            .ok()??;
+        Some(f(SeqlockVersion(seq, PhantomData), value))
     }
 
     /// Read the stored value through exclusive mutable access without touching
@@ -1032,6 +1059,28 @@ mod tests {
     struct OtherTag;
 
     #[test]
+    fn borrowed_update_exposes_only_committed_changes_and_allows_retry() {
+        let (lock, mut writer) = Seqlock::<u32, VersionTag>::new_pair(7);
+        let known = SeqlockVersion::INITIAL;
+        assert_eq!(
+            lock.try_with_update(known, |_, _| panic!("unchanged")),
+            None::<()>
+        );
+        let version = lock.write_version(&mut writer, 9);
+        for _ in 0..2 {
+            assert_eq!(
+                lock.try_with_update(known, |v, n| (v, *n)),
+                Some((version, 9))
+            );
+        }
+        lock.core.seq.store(3, Ordering::Release);
+        assert_eq!(
+            lock.try_with_update(version, |_, _| panic!("writer active")),
+            None::<()>
+        );
+    }
+
+    #[test]
     fn uninitialized_cursor_observes_initial_and_later_snapshots_once() {
         let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(7);
         let mut cursor = SeqlockVersion::UNINITIALIZED;
@@ -1063,6 +1112,13 @@ mod tests {
         let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(11);
         let initial = lock.version();
         let committed = lock.write_version(&mut perm, 22);
+        let mut observed = None;
+        assert_eq!(
+            lock.try_with_at_version(initial, |v| observed = Some(*v)),
+            None
+        );
+        assert_eq!(observed, None);
+        assert_eq!(lock.try_with_at_version(committed, |v| *v + 1), Some(23));
         assert_eq!(lock.try_read_at_version(initial), None);
         let mut dst = 99;
         assert!(!lock.try_read_into_at_version(initial, &mut dst));
@@ -1854,6 +1910,25 @@ mod tests {
         holder.words_shared.write_ref_shared(&[7, 8, 9]);
         assert_eq!(holder.words_shared.read(), Some([7, 8, 9]));
         assert_eq!(holder.words_shared.sequence(), 2);
+    }
+
+    #[test]
+    fn versioned_borrow_tracks_the_snapshot_across_contention_and_wrap() {
+        let (lock, mut perm) = Seqlock::<u32, VersionTag>::new_pair(10);
+        lock.core.seq.store(u32::MAX - 1, Ordering::Release);
+        let prior = lock.version();
+        assert_eq!(lock.read_with_version(|v, n| (v, *n)), Some((prior, 10)));
+        lock.core.seq.store(u32::MAX, Ordering::Release);
+        assert_eq!(
+            lock.read_with_version(|_, _| panic!("writer active")),
+            None::<()>
+        );
+        lock.core.seq.store(u32::MAX - 1, Ordering::Release);
+        lock.write(&mut perm, 25);
+        assert_eq!(
+            lock.read_with_version(|v, n| (v, *n)),
+            Some((SeqlockVersion::INITIAL, 25))
+        );
     }
 
     #[test]

@@ -1033,3 +1033,108 @@ mod proptests {
         }
     }
 }
+
+#[test]
+fn stack_audit_register_table_uses_aligned_pc_for_data_and_dispatch_pc_for_targets() {
+    // Thumb ADDW at 0x1006 uses 0x1008. The dispatch at 0x100a uses
+    // 0x100e. LLVM put the table at 0x1014 between two literal pools.
+    let report = "00001000 <init>:
+    1000: b510 push {r4, lr}
+    1002: d00d beq.n 1020 <init+0x20>
+    1004: b099 sub sp, #100
+    1006: f20f 010c addw r1, pc, #12
+    100a: e8d1 f000 tbb [r1, r0]
+    100e: bf00 nop
+    1010: 1000f800 .word 0x1000f800
+    1014: 09070907 .word 0x09070907
+    1018: 7fffffff .word 0x7fffffff
+    101c: 4a00 ldr r2, [pc, #-8] @ (1018 <init+0x18>)
+    101e: 4770 bx lr
+    1020: f000 f801 bl 2000 <helper>
+    1024: 4770 bx lr
+00002000 <helper>:
+    2000: f5ad 7d80 sub.w sp, sp, #950
+    2004: 4770 bx lr";
+    let halfwords = report
+        .replace("tbb [r1, r0]", "tbh [r1, r0, lsl #1]")
+        .replace("09070907", "00090007");
+    for input in [report, &halfwords] {
+        let err =
+            validate_loader_init_stack_report(input).expect_err("deep path through the table");
+        assert!(err.to_string().contains("1058 bytes"), "{err}");
+        assert!(validate_loader_init_stack_report(&input.replace("#950", "#500")).is_ok());
+    }
+}
+
+#[test]
+fn stack_audit_keeps_a_final_tbh_offset_that_looks_like_a_nop() {
+    // The inline table ends at the pool. PC + 2 * 0xbf00 reaches 0x18e10
+    // with 100 more bytes live than the direct branch to the same call.
+    let report = "00001000 <init>:
+    1000: b510 push {r4, lr}
+    1002: f017 8705 beq.w 18e10 <init+0x17e10>
+    1006: b099 sub sp, #100
+    1008: f20f 0104 addw r1, pc, #4
+    100c: e8d1 f010 tbh [r1, r0, lsl #1]
+    1010: bf000004 .word 0xbf000004
+    1014: 007fffff .word 0x007fffff
+    1018: f85f 2008 ldr.w r2, [pc, #-8] @ (1014 <init+0x14>)
+    101c: 4770 bx lr
+   18e10: f000 f8f6 bl 19000 <helper>
+   18e14: 4770 bx lr
+00019000 <helper>:
+   19000: b0fd sub sp, #500
+   19002: b0f0 sub sp, #448
+   19004: 4770 bx lr";
+    let err = validate_loader_init_stack_report(report).expect_err("deep TBH predecessor");
+    assert!(err.to_string().contains("1056 bytes"), "{err}");
+    assert!(
+        validate_loader_init_stack_report(
+            &report.replace("b0f0 sub sp, #448", "b0e4 sub sp, #400")
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn stack_audit_rejects_unproven_register_table_bases() {
+    let report = "00001000 <init>:
+    1000: bf00 nop
+    1002: f20f 0106 addw r1, pc, #6
+    1006: e8d1 f000 tbb [r1, r0]
+    100a: 0101 .short 0x0101
+    100c: 4770 bx lr";
+    for input in [
+        report.replace("addw r1", "addw r2"),
+        report.replace("pc, #6", "r2, #6"),
+        report.replace("pc, #6", "pc, #20"),
+        report.replace("bf00 nop", "bf08 it eq"),
+        report.replace("bf00 nop", "d001 beq.n 1006 <init+0x6>"),
+        report.replace("1002:", "1004:"),
+        report.replace("0x0101", "0x0180"),
+    ] {
+        assert!(
+            validate_loader_init_stack_report(&input).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn stack_audit_displaced_table_can_branch_to_the_next_instruction() {
+    // With the table out of line the last zero is a real edge to 0x100e.
+    let report = "00001000 <init>:
+    1000: b510 push {r4, lr}
+    1002: d004 beq.n 100e <init+0xe>
+    1004: b099 sub sp, #100
+    1006: f20f 010c addw r1, pc, #12
+    100a: e8d1 f000 tbb [r1, r0]
+    100e: f000 f801 bl 2000 <helper>
+    1012: bd10 pop {r4, pc}
+    1014: 0002 .short 0x0002
+00002000 <helper>:
+    2000: f5ad 7d80 sub.w sp, sp, #950
+    2004: 4770 bx lr";
+    let err = validate_loader_init_stack_report(report).expect_err("zero offset reaches helper");
+    assert!(err.to_string().contains("1058 bytes"), "{err}");
+}

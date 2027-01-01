@@ -1,10 +1,10 @@
 use crate::package::RideData;
+use crate::package::test_support::ReplyTelemetry;
 use crate::package::test_support::sample_all_data_payloads;
 use crate::protocol::{
-    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyAllDataLiveValues,
-    FloatOutBoyRealtimeDataHeader, FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues,
-    FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail,
-    encode_float_out_boy_get_realtime_data_response_into,
+    FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY, FloatOutBoyRealtimeDataHeader,
+    FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeSelectedRequest,
+    FloatOutBoyRealtimeTail, encode_float_out_boy_get_realtime_data_response_into,
     encode_float_out_boy_realtime_data_response_into,
     encode_float_out_boy_realtime_selected_response_into, realtime_value,
 };
@@ -29,21 +29,38 @@ fn live_values(
         0.0,
         0.0,
         transition_boost,
-        crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
     )
+}
+
+#[inline(never)]
+fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
+    static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
+    *SNAPSHOT.get_or_init(|| {
+        let firmware = vescpkg_rs::test_support::FirmwareTest::new();
+        firmware.gnss().snapshot().expect("GNSS snapshot")
+    })
 }
 
 fn encode_selected(
     request: FloatOutBoyRealtimeSelectedRequest,
     payloads: &RideData,
-    telemetry: FloatOutBoyAllDataLiveValues,
+    telemetry: ReplyTelemetry,
     header: FloatOutBoyRealtimeDataHeader,
     live: FloatOutBoyRealtimeLiveValues,
     gnss: Option<GnssSnapshot>,
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+    let selected = request
+        .with_gnss(|| gnss)
+        .expect("selected GNSS fields have a sample");
+    let firmware = telemetry.firmware(payloads);
     let len = encode_float_out_boy_realtime_selected_response_into(
-        request, payloads, telemetry, header, live, gnss, &mut buf,
+        &selected,
+        payloads,
+        firmware.telemetry(),
+        &header,
+        &live,
+        &mut buf,
     )
     .expect("selected realtime fits");
     buf[..len].to_vec()
@@ -56,9 +73,16 @@ fn encode_realtime_data_with_runtime(
     live: FloatOutBoyRealtimeLiveValues,
 ) -> std::vec::Vec<u8> {
     let mut buf = [0_u8; REALTIME_DATA_CAPACITY];
-    let len =
-        encode_float_out_boy_realtime_data_response_into(payloads, header, tail, live, &mut buf)
-            .expect("realtime data fits");
+    let firmware = ReplyTelemetry::default().firmware(payloads);
+    let len = encode_float_out_boy_realtime_data_response_into(
+        payloads,
+        header,
+        tail,
+        &live,
+        firmware.telemetry(),
+        &mut buf,
+    )
+    .expect("realtime data fits");
     buf[..len].to_vec()
 }
 
@@ -81,7 +105,6 @@ fn selected_header(payloads: &RideData) -> FloatOutBoyRealtimeDataHeader {
 
 fn selected_live_values() -> FloatOutBoyRealtimeLiveValues {
     live_values(SignedRatio::from_ratio_const(0.5), 0.004, 250.0, 1.0)
-        .with_temperatures(crate::package::test_support::sample_reply_telemetry().temperatures())
 }
 
 fn encode_float_out_boy_get_realtime_data_response(payloads: &RideData) -> [u8; 72] {
@@ -158,12 +181,102 @@ fn booster_telemetry_reports_newton_meters_separately_from_motor_current() {
         realtime_value(
             &payloads,
             FloatOutBoyRealtimeDataItem::BoosterTorque,
-            live_values(remote, 0.002, 500.0, 1.0),
+            &live_values(remote, 0.002, 500.0, 1.0),
+            ReplyTelemetry::default().firmware(&payloads).telemetry(),
         ),
         4.0,
     );
     let legacy = encode_float_out_boy_get_realtime_data_response(&payloads);
     assert_f32_be(&legacy, 60, 4.0);
+}
+
+#[test]
+fn internal_realtime_reserves_each_packet_before_writing() {
+    use crate::protocol::{
+        FloatOutBoyChargingState::{Charging, NotCharging},
+        FloatOutBoyRunState::{Running, Startup},
+    };
+    let live = selected_live_values();
+    let firmware = crate::package::test_support::sample_reply_telemetry()
+        .firmware(&sample_all_data_payloads());
+    let tail = FloatOutBoyRealtimeTail::new(0x1234_5678, FirmwareFaultWireCode::from_wire_code(3));
+    for (run, charge, mask, len) in [
+        (Startup, NotCharging, 4, 59),
+        (Running, NotCharging, 5, 81),
+        (Startup, Charging, 6, 63),
+        (Running, Charging, 7, 85),
+    ] {
+        let ride = sample_all_data_payloads();
+        let state = ride.ride_state().with_run_state(run).with_charging(charge);
+        let ride = ride.with_ride_state(state);
+        let header = selected_header(&ride);
+        let mut buf = [0xaa; REALTIME_DATA_CAPACITY];
+        for capacity in 0..len {
+            let result = encode_float_out_boy_realtime_data_response_into(
+                &ride,
+                header,
+                tail,
+                &live,
+                firmware.telemetry(),
+                &mut buf[..capacity],
+            );
+            assert_eq!(result, Err(vesc_protocol::CursorError::new(capacity, len)));
+            assert_eq!(buf, [0xaa; REALTIME_DATA_CAPACITY]);
+        }
+        assert_eq!(
+            encode_float_out_boy_realtime_data_response_into(
+                &ride,
+                header,
+                tail,
+                &live,
+                firmware.telemetry(),
+                &mut buf[..len]
+            ),
+            Ok(len)
+        );
+        assert_eq!(buf[2], mask);
+        let mut values = Vec::new();
+        for item in super::FLOAT_OUT_BOY_REALTIME_DATA_ITEMS {
+            values.push(realtime_value(&ride, item, &live, firmware.telemetry()));
+        }
+        if run == Running {
+            for item in super::FLOAT_OUT_BOY_REALTIME_RUNTIME_ITEMS {
+                values.push(realtime_value(&ride, item, &live, firmware.telemetry()));
+            }
+        }
+        if charge == Charging {
+            values.push(ride.charging_current().current().as_amps());
+            values.push(ride.charging_voltage().voltage().as_volts());
+        }
+        let expected: Vec<_> = values
+            .into_iter()
+            .flat_map(|value| vesc_protocol::buffer::float16_auto_bits(value).to_be_bytes())
+            .collect();
+        assert_eq!(&buf[12..len - 9], expected);
+
+        assert_eq!(&buf[len - 9..len], &[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 3]);
+        assert!(buf[len..].iter().all(|&byte| byte == 0xaa));
+    }
+}
+
+#[test]
+fn legacy_realtime_reserves_a_complete_frame_before_writing() {
+    let payloads = sample_all_data_payloads();
+    let encode = |out: &mut [u8]| {
+        encode_float_out_boy_get_realtime_data_response_into(
+            &payloads,
+            SignedRatio::from_ratio_const(0.0),
+            0.0,
+            out,
+        )
+    };
+    let mut out = [0xa5; 80];
+    for len in 0..72 {
+        assert!(encode(&mut out[..len]).is_err());
+        assert_eq!(out, [0xa5; 80]);
+    }
+    assert_eq!(encode(&mut out), Ok(72));
+    assert_eq!(&out[72..], &[0xa5; 8]);
 }
 
 #[test]
@@ -182,7 +295,8 @@ fn realtime_encoders_use_live_remote_input_like_float_out_boy() {
         realtime_value(
             &payloads,
             FloatOutBoyRealtimeDataItem::RemoteInput,
-            live_values(input, 0.002, 500.0, 1.0),
+            &live_values(input, 0.002, 500.0, 1.0),
+            ReplyTelemetry::default().firmware(&payloads).telemetry(),
         ),
         0.5,
     );
@@ -269,6 +383,26 @@ fn internal_realtime_encodes_typed_control_timing_and_atr_transition_boost() {
     assert!((decode_normal_float16([bytes[12], bytes[13]]) - 4.0).abs() < 0.01);
     assert!((decode_normal_float16([bytes[14], bytes[15]]) - 250.0).abs() < 0.1);
     assert!((decode_normal_float16([bytes[68], bytes[69]]) - 1.75).abs() < 0.001);
+}
+
+#[test]
+fn selected_realtime_reserves_the_complete_header() {
+    let ride = sample_all_data_payloads();
+    let selected = selected_request(0, 0, 0).with_gnss(|| None).unwrap();
+    let mut buf = [0xaa; 15];
+    let firmware = ReplyTelemetry::default().firmware(&ride);
+    for capacity in 0..15 {
+        let result = encode_float_out_boy_realtime_selected_response_into(
+            &selected,
+            &ride,
+            firmware.telemetry(),
+            &selected_header(&ride),
+            &selected_live_values(),
+            &mut buf[..capacity],
+        );
+        assert_eq!(result, Err(vesc_protocol::CursorError::new(capacity, 15)));
+        assert_eq!(buf, [0xaa; 15]);
+    }
 }
 
 #[test]
@@ -372,7 +506,12 @@ fn selected_realtime_mask1_bits_project_the_typed_realtime_inventory() {
         );
 
         assert_eq!(bytes.len(), 19, "mask1 bit {bit}");
-        assert_f32_auto_be(&bytes, 15, realtime_value(&payloads, item, live));
+        let firmware = crate::package::test_support::sample_reply_telemetry().firmware(&payloads);
+        assert_f32_auto_be(
+            &bytes,
+            15,
+            realtime_value(&payloads, item, &live, firmware.telemetry()),
+        );
     }
 }
 
@@ -405,9 +544,17 @@ fn selected_realtime_mask2_keeps_odometer_integer_and_numeric_order() {
 }
 
 #[test]
+fn selected_realtime_requires_gnss_only_for_selected_fields() {
+    let without = selected_request(0, 0, 0)
+        .with_gnss(|| panic!("unused GNSS should not be sampled"))
+        .unwrap();
+    assert!(without.gnss().is_none());
+    assert!(selected_request(0, 0, 1 << 9).with_gnss(|| None).is_none());
+}
+
+#[test]
 fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let mask = 0x0000_7e00;
 
@@ -435,7 +582,6 @@ fn selected_realtime_gnss_keeps_float64_coordinates_and_converts_speed() {
 
 #[test]
 fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
     let payloads = sample_all_data_payloads();
     let bytes = encode_selected(
         selected_request(1, 0x7fff_ffc3, 0x0000_7fff),
@@ -443,7 +589,7 @@ fn selected_realtime_all_current_float32_fields_fit_the_exact_capacity() {
         crate::package::test_support::sample_reply_telemetry(),
         selected_header(&payloads),
         selected_live_values(),
-        Some(firmware.gnss().snapshot().expect("GNSS snapshot")),
+        Some(sample_gnss_snapshot()),
     );
 
     assert_eq!(
@@ -486,11 +632,12 @@ fn assert_decoded_mask1_all(
     fields: &refloat_protocol::realtime::RealtimeFields,
     payloads: &RideData,
     live: FloatOutBoyRealtimeLiveValues,
-    telemetry: FloatOutBoyAllDataLiveValues,
+    telemetry: ReplyTelemetry,
     float_tolerance: f32,
 ) {
     use FloatOutBoyRealtimeDataItem as Item;
-    let val = |item| realtime_value(payloads, item, live);
+    let firmware = telemetry.firmware(payloads);
+    let val = |item| realtime_value(payloads, item, &live, firmware.telemetry());
     let expected_m1 = [
         val(Item::MotorSpeed),
         val(Item::MotorErpm),
@@ -652,8 +799,7 @@ fn command_33_host_decode_round_trips_flags_and_every_verified_field() {
         RtControlFlags, RtExtraFlags, RtMask1, RtMask2, decode_realtime_app_data,
     };
 
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let live = selected_live_values();
     let all_mask1 = 0x7fff_ffc3;
@@ -696,8 +842,7 @@ fn command_33_host_decode_round_trips_flags_and_every_verified_field() {
 fn command_33_host_decode_succeeds_for_many_valid_mask_subsets() {
     use refloat_protocol::decode_realtime_app_data;
 
-    let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-    let gnss = firmware.gnss().snapshot().expect("GNSS snapshot");
+    let gnss = sample_gnss_snapshot();
     let payloads = sample_all_data_payloads();
     let live = selected_live_values();
     let telemetry = crate::package::test_support::sample_reply_telemetry();
@@ -842,11 +987,10 @@ mod proptests {
         FloatOutBoyDarkRideState, FloatOutBoyDataRecorderFlags, FloatOutBoyFootpadSample,
         FloatOutBoyFootpadState, FloatOutBoyMode, FloatOutBoyRealtimeDataHeader,
         FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimeMotorCurrents,
-        FloatOutBoyRealtimeMotorTemperatures, FloatOutBoyRealtimePrecision,
-        FloatOutBoyRealtimeRuntimeSetpoints, FloatOutBoyRealtimeSelectedRequest,
-        FloatOutBoyRealtimeTail, FloatOutBoyRideState, FloatOutBoyRunState,
-        FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition, FloatOutBoyWheelSlipState,
-        encode_float_out_boy_get_realtime_data_response_into,
+        FloatOutBoyRealtimePrecision, FloatOutBoyRealtimeRuntimeSetpoints,
+        FloatOutBoyRealtimeSelectedRequest, FloatOutBoyRealtimeTail, FloatOutBoyRideState,
+        FloatOutBoyRunState, FloatOutBoySetpointAdjustment, FloatOutBoyStopCondition,
+        FloatOutBoyWheelSlipState, encode_float_out_boy_get_realtime_data_response_into,
         encode_float_out_boy_realtime_data_response_into,
         encode_float_out_boy_realtime_selected_response_into,
     };
@@ -936,18 +1080,17 @@ mod proptests {
     }
 
     fn arb_all_data_payloads()
-    -> impl Strategy<Value = (RideData, crate::protocol::FloatOutBoyAllDataLiveValues)> {
+    -> impl Strategy<Value = (RideData, crate::package::test_support::ReplyTelemetry)> {
         (
             arb_telemetry_f32_32(),
             arb_ride_state(),
             0_u8..=19,
             0_u8..=3,
             any::<bool>(),
-            any::<bool>(),
             any::<u64>(),
         )
             .prop_map(
-                |(f, ride_state, beep_id, footpad_id, has_opt_curr, has_opt_temp, odometer)| {
+                |(f, ride_state, beep_id, footpad_id, has_opt_curr, odometer)| {
                     let footpad = FloatOutBoyFootpadSample::new(
                         Voltage::from_volts(f[0]),
                         Voltage::from_volts(f[1]),
@@ -967,10 +1110,6 @@ mod proptests {
                         DirectionalMotorCurrent::new(Current::from_amps(f[9])),
                         DirectionalMotorCurrent::new(Current::from_amps(f[10])),
                         BatteryCurrent::new(Current::from_amps(f[11])),
-                    );
-                    let temps = FloatOutBoyRealtimeMotorTemperatures::new(
-                        MosfetTemperature::new(Temperature::from_degrees_celsius(f[12])),
-                        MotorTemperature::new(Temperature::from_degrees_celsius(f[13])),
                     );
                     let beep = FloatOutBoyBeepReason::try_from(beep_id)
                         .unwrap_or(FloatOutBoyBeepReason::None);
@@ -993,11 +1132,11 @@ mod proptests {
                             BatteryCurrent::new(Current::from_amps(f[31])),
                             BatteryVoltage::new(Voltage::from_volts(f[19])),
                         ),
-                        crate::protocol::FloatOutBoyAllDataLiveValues::new(
+                        crate::package::test_support::ReplyTelemetry::new(
                             has_opt_curr.then(|| MotorCurrent::new(Current::from_amps(f[23]))),
                             TripDistance::new(Distance::from_meters(f[24])),
-                            temps,
-                            has_opt_temp.then(|| Temperature::from_degrees_celsius(f[25])),
+                            MosfetTemperature::new(Temperature::from_degrees_celsius(f[12])),
+                            MotorTemperature::new(Temperature::from_degrees_celsius(f[13])),
                             OdometerMeters::from_meters(odometer),
                             AmpHoursDischarged::new(Charge::from_amp_hours(f[26])),
                             AmpHoursCharged::new(Charge::from_amp_hours(f[27])),
@@ -1020,17 +1159,7 @@ mod proptests {
                 f[4],
                 f[5],
                 f[6],
-                crate::protocol::FloatOutBoyRealtimeMotorTemperatures::default(),
             )
-        })
-    }
-
-    #[inline(never)]
-    fn sample_gnss_snapshot() -> vescpkg_rs::GnssSnapshot {
-        static SNAPSHOT: std::sync::OnceLock<vescpkg_rs::GnssSnapshot> = std::sync::OnceLock::new();
-        *SNAPSHOT.get_or_init(|| {
-            let firmware = vescpkg_rs::test_support::FirmwareTest::new();
-            firmware.gnss().snapshot().expect("GNSS snapshot")
         })
     }
 
@@ -1043,7 +1172,7 @@ mod proptests {
 
         #[test]
         fn realtime_and_legacy_encoders_never_panic_and_match_exact_lengths(
-            (payloads, _sampled) in arb_all_data_payloads(),
+            (payloads, sampled) in arb_all_data_payloads(),
             live_values in arb_live_values(),
             ticks in any::<u32>(),
             alert_mask in any::<u32>(),
@@ -1094,12 +1223,14 @@ mod proptests {
                 FirmwareFaultWireCode::from_wire_code(fault_code),
             );
 
+            let firmware = sampled.firmware(&payloads);
             let mut response_buf = [0_u8; REALTIME_DATA_CAPACITY];
             let response_len = encode_float_out_boy_realtime_data_response_into(
                 &payloads,
                 header,
                 tail,
-                live_values,
+                &live_values,
+                firmware.telemetry(),
                 &mut response_buf,
             )
             .expect("command-31 realtime fits");
@@ -1164,16 +1295,21 @@ mod proptests {
                 payloads.footpad().state(),
                 payloads.beep_reason(),
             );
-            let gnss = include_gnss.then(sample_gnss_snapshot);
+            let gnss = include_gnss.then(super::sample_gnss_snapshot);
+            let Some(selected) = request.with_gnss(|| gnss) else {
+                prop_assert!(request.selects_gnss() && gnss.is_none());
+                return Ok(());
+            };
+            prop_assert_eq!(request.selects_gnss(), selected.gnss().is_some());
 
             let mut response_buf = [0_u8; FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY];
+            let firmware = sampled.firmware(&payloads);
             let response_len = encode_float_out_boy_realtime_selected_response_into(
-                request,
+                &selected,
                 &payloads,
-                sampled,
-                header,
-                live_values,
-                gnss,
+                firmware.telemetry(),
+                &header,
+                &live_values,
                 &mut response_buf,
             )
             .expect("command-33 realtime fits");
@@ -1188,7 +1324,7 @@ mod proptests {
                 + usize::try_from((primary_mask & 0x7fff_ffc0).count_ones())
                     .unwrap_or_default()
                     * scalar_width;
-            let gnss_bytes = if gnss.is_some() {
+            let gnss_bytes = if request.selects_gnss() {
                 (if secondary_mask & (1 << 9) != 0 { 8 } else { 0 })
                     + (if secondary_mask & (1 << 10) != 0 { 8 } else { 0 })
                     + usize::try_from((secondary_mask & 0x0000_3800).count_ones())

@@ -2,7 +2,6 @@ use super::super::state::FloatOutBoyPackageState;
 use super::main_inputs::drain_main_inputs;
 use super::main_worker::execute_pending_persistence;
 use crate::beeper::FloatOutBoyBeeperAlert;
-use crate::package::RideData;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
     default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
@@ -15,21 +14,6 @@ use crate::protocol::{
 use core::time::Duration;
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
-
-fn prepare_float_out_boy_aux_thread_tick(
-    state: &mut FloatOutBoyPackageState,
-    owner: &crate::package::state::FloatOutBoyInternalLedOwner,
-    system_time_ticks: SystemInstant,
-) -> (
-    crate::package::state::InternalLedStepSnapshot,
-    Option<SampleRate>,
-) {
-    let sample_rate = state.check_frequency_tracking(state.is_running(), system_time_ticks);
-    (
-        state.take_internal_led_step(owner, system_time_ticks),
-        sample_rate,
-    )
-}
 
 pub(in crate::package) fn drain_main_inputs_only_for_test(
     shared: &FloatOutBoyShared,
@@ -71,7 +55,7 @@ pub(in crate::package) fn flush_main_inputs_for_test(
         );
         let _ = execute_pending_persistence(state, io, now, should_terminate);
         shared.publish_initial(state, &mut seed.tx);
-        shared.publish_main_to_aux(state, &mut seed.tx.tx, None);
+        shared.publish_main_to_aux(state, &mut seed.tx.tx);
     });
 }
 
@@ -368,7 +352,7 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let input = crate::package::state::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
-    let (_alert, command, _, _) = super::main_worker::prepare_main_thread_state_tick(
+    let (_alert, command, _) = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
         input,
@@ -476,62 +460,64 @@ fn float_out_boy_main_thread_drives_typed_ppm_beeper_levels_like_float_out_boy_l
     );
     assert!(pkg.with_state(FloatOutBoyPackageState::startup_configured));
 }
-#[test]
-fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
+
+fn assert_beeper_acquires_ppm(expected: DigitalOutputLevel) {
     let fw = FirmwareTest::new();
     fw.set_imu_ready(true);
     let pkg = fw
         .start_package::<crate::FloatOutBoyPackage>()
         .expect("start FOB");
-    let mut worker = pkg
-        .worker::<super::FloatOutBoyMainWorker>()
-        .expect("main worker");
-    pkg.with_state_mut(|state| state.beeper.on(true));
+    let mut config = default_float_out_boy_config_bytes();
+    config[99] = 2;
+    config[248] = 0;
+    assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+    let mut worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    assert!(worker.inner().beeper_pin.is_none());
+    config[248] = 1;
+    pkg.with_state_mut(|state| {
+        assert!(state.store_serialized_config(&config));
+        if expected == DigitalOutputLevel::High {
+            // An active alert suppresses the ordinary low edge on this tick.
+            state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+            state.beeper.on(true);
+        }
+    });
+    fw.clear_digital_writes();
     fw.advance_us(2_000);
     assert!(worker.step().is_some());
     assert!(worker.inner().beeper_pin.is_some());
-    pkg.with_state_mut(|state| {
-        let mut configured = worker.inner().beeper_pin.is_some();
-        assert!(!state.take_beeper_configuration_request(&mut configured));
-        assert!(configured);
-    });
+    assert_eq!(fw.last_digital_write(), Some((DigitalPin::PPM, expected)));
+    fw.advance_us(2_000);
+    assert!(worker.step().is_some());
+    assert!(worker.inner().beeper_pin.is_some());
 }
+
+#[test]
+fn main_thread_consumes_beeper_pin_setup_when_a_level_wins_the_same_tick() {
+    assert_beeper_acquires_ppm(DigitalOutputLevel::High);
+}
+
 #[test]
 fn beeper_pin_setup_preserves_disabled_ppm_input_like_refloat_startup() {
-    let _firmware = FirmwareTest::new();
     for (remote_type, expected) in [(0, true), (1, true), (2, false)] {
-        let mut state = FloatOutBoyPackageState::new(RideData::default());
-        let mut beeper_pin_configured = false;
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
         let mut config = default_float_out_boy_config_bytes();
         config[99] = remote_type;
         config[248] = 0;
-        assert!(state.store_serialized_config(&config));
-
+        assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+        let worker = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
         assert_eq!(
-            state.take_beeper_configuration_request(&mut beeper_pin_configured),
+            worker.inner().beeper_pin.is_some(),
             expected,
             "remote_type={remote_type}"
         );
-        assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
     }
 }
 
 #[test]
 fn enabling_the_beeper_after_startup_acquires_ppm_instead_of_reproducing_refloats_bug() {
-    let _firmware = FirmwareTest::new();
-    let mut state = FloatOutBoyPackageState::new(RideData::default());
-    let mut beeper_pin_configured = false;
-    let mut config = default_float_out_boy_config_bytes();
-    config[99] = 2;
-    config[248] = 0;
-    assert!(state.store_serialized_config(&config));
-    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
-
-    config[248] = 1;
-    assert!(state.store_serialized_config(&config));
-
-    assert!(state.take_beeper_configuration_request(&mut beeper_pin_configured));
-    assert!(!state.take_beeper_configuration_request(&mut beeper_pin_configured));
+    assert_beeper_acquires_ppm(DigitalOutputLevel::Low);
 }
 
 #[test]
@@ -1029,8 +1015,7 @@ fn aux_tick_renders_and_paints_one_internal_led_frame() {
     let mut paints = 0;
     let mut painted = [0; 4];
 
-    let (snapshot, _) =
-        prepare_float_out_boy_aux_thread_tick(&mut state, &owner, SystemInstant::from_ticks(0));
+    let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 1.0 / 30.0);
     if owner.last_step_painted {
         paints += 1;
@@ -1192,6 +1177,17 @@ fn b6_leds_keep_the_ppm_pin_across_beeps_and_runtime_beeper_toggles() {
 }
 
 #[test]
+fn led_frame_excludes_startup_but_preserves_disabled_pulses() {
+    let fw = FirmwareTest::new();
+    for state in [FloatOutBoyRunState::Startup, FloatOutBoyRunState::Disabled] {
+        let shared = FloatOutBoyShared::from_state_for_test(board(state, FloatOutBoyMode::Normal));
+        let mail = shared.main_to_aux.read().unwrap();
+        let frame = super::aux_worker::read_led_frame(&shared, &mail, *fw.firmware());
+        assert_eq!(frame.is_some(), state == FloatOutBoyRunState::Disabled);
+    }
+}
+
+#[test]
 fn led_mailbox_only_publishes_commands_and_changed_limits() {
     let fw = FirmwareTest::new();
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
@@ -1255,21 +1251,74 @@ fn aux_worker_retains_failed_teardown_when_event_queue_is_full() {
     check_teardown_retry(true);
 }
 
+#[test]
+fn aux_worker_reopens_after_close_and_waits_for_initial_latch() {
+    use crate::leds::{FloatOutBoyLedMode, FloatOutBoyLedPin};
+    use vescpkg_rs::stm32::ws2812::reset_host_state;
+
+    let fw = FirmwareTest::new();
+    let _ws2812 = Ws2812Guard;
+    reset_host_state();
+    fw.set_imu_ready(true);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<super::FloatOutBoyMainWorker>().unwrap();
+    let mut aux = pkg.worker::<super::FloatOutBoyAuxWorker>().unwrap();
+    let mut leds_perm = crate::package::test_support::dummy_start_tokens()
+        .aux_seed
+        .leds_perm;
+    let mut config = default_float_out_boy_config_bytes();
+    config[180] = 1;
+    config[181] = 1;
+    config[233] = FloatOutBoyLedPin::C9.id();
+
+    for mode in [
+        FloatOutBoyLedMode::Internal,
+        FloatOutBoyLedMode::Off,
+        FloatOutBoyLedMode::Internal,
+    ] {
+        config[232] = mode.id();
+        assert!(pkg.with_state_mut(|state| state.store_serialized_config(&config)));
+        fw.advance_us(2_000);
+        assert!(main.step().is_some());
+        assert!(aux.step().is_some());
+        // Main consumes the auxiliary worker's hardware outcome on its next tick.
+        fw.advance_us(2_000);
+        assert!(main.step().is_some());
+        assert_eq!(
+            pkg.with_state(FloatOutBoyPackageState::internal_leds_operational),
+            mode.uses_internal_leds()
+        );
+        if mode.uses_internal_leds() {
+            pkg.shared()
+                .aux_leds
+                .with_mut(&mut leds_perm, |leds| assert!(!leds.last_step_painted))
+                .unwrap();
+            fw.advance_us(33_333);
+            assert!(aux.step().is_some());
+            pkg.shared()
+                .aux_leds
+                .with_mut(&mut leds_perm, |leds| assert!(leds.last_step_painted))
+                .unwrap();
+        }
+    }
+}
+
+fn led_outcome(ticks: u32) -> super::InternalLedStepOutcome {
+    super::InternalLedStepOutcome {
+        confirmation: Some(SystemInstant::from_ticks(ticks)),
+        retry_refresh: false,
+        operational: false,
+        driver_uses_b6: false,
+    }
+}
+
 fn fill_aux_events(shared: &FloatOutBoyShared) {
     let mut tx = crate::package::test_support::dummy_start_tokens()
         .aux_seed
         .aux_event_tx;
     let queue = &shared.aux_events;
     while queue.len() < queue.capacity() {
-        queue
-            .push(
-                &mut tx,
-                super::AuxEvent::ImuRate {
-                    rate: SampleRate::from_hertz(620.0),
-                    at: SystemInstant::from_ticks(100),
-                },
-            )
-            .unwrap();
+        queue.push(&mut tx, led_outcome(100)).unwrap();
     }
 }
 
@@ -1500,12 +1549,12 @@ fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
     fill_aux_events(&shared);
     let first = crate::package::state::MotorConfigSnapshot {
         battery_cell_count: BatteryCellCount::try_new(12).ok(),
-        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.25).unwrap(),
         ..Default::default()
     };
     let latest = crate::package::state::MotorConfigSnapshot {
         battery_cell_count: BatteryCellCount::try_new(18).ok(),
-        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5),
+        motor_torque_constant: MotorTorqueConstant::try_from_newton_meters_per_amp(0.5).unwrap(),
         ..first
     };
     for value in [first, latest] {
@@ -1543,11 +1592,8 @@ fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
 
 #[test]
 fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
-    let (queue, mut tx, mut rx) = SpscQueue::<super::AuxEvent, 8>::new_parts();
-    let event = |ticks: u16| super::AuxEvent::ImuRate {
-        rate: SampleRate::from_hertz(f32::from(ticks)),
-        at: SystemInstant::from_ticks(u32::from(ticks)),
-    };
+    let (queue, mut tx, mut rx) = SpscQueue::<super::InternalLedStepOutcome, 8>::new_parts();
+    let event = led_outcome;
     for tick in 0..8 {
         queue.push(&mut tx, event(tick)).unwrap();
     }
@@ -1562,7 +1608,7 @@ fn aux_event_queue_retains_eight_events_in_order_across_wrap() {
         assert_eq!(queue.pop(&mut rx), Some(event(tick)));
     }
     assert_eq!(queue.pop(&mut rx), None);
-    assert!(core::mem::size_of::<super::AuxEvent>() <= 16);
+    assert!(core::mem::size_of::<super::InternalLedStepOutcome>() <= 16);
 }
 
 #[test]

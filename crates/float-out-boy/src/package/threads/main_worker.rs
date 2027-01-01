@@ -3,7 +3,7 @@
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::package::FloatOutBoyShared;
 use crate::package::state::{
-    self, ConfigPersistenceOutcome, ControllerInputSnapshot, ControllerInputSource,
+    self, BeeperOutput, ConfigPersistenceOutcome, ControllerInputSnapshot, ControllerInputSource,
     FloatOutBoyHapticAudioCommand, FloatOutBoyPackageState, MainWorkerSeed, snapshot_motor_runtime,
 };
 use core::time::Duration;
@@ -19,18 +19,25 @@ const BACKUP_DISTANCE_METERS: u64 = 200;
 const BACKUP_RETRY_COOLDOWN: vescpkg_rs::TickDuration =
     vescpkg_rs::TickDuration::saturating_from_secs(5);
 const MAIN_FREQ_CHECK_DIVIDER: u8 = 16;
+const FREQUENCY_CHECK_SPACING: u8 = MAIN_FREQ_CHECK_DIVIDER / 2;
 
-fn take_beeper_output(
-    state: &mut FloatOutBoyPackageState,
-    beeper_pin_configured: &mut bool,
-    alert_level: Option<FloatOutBoyBeeperLevel>,
-) -> Option<FloatOutBoyBeeperLevel> {
-    let level = state.beeper.take_level().or(alert_level);
-    let configure = state.take_beeper_configuration_request(beeper_pin_configured);
-    if !*beeper_pin_configured {
-        return None;
+impl BeeperOutput {
+    fn apply(self, gpio: vescpkg_rs::Gpio, pin: &mut Option<vescpkg_rs::OwnedDigitalOutputPin>) {
+        match self {
+            Self::Release => *pin = None,
+            Self::Hold => {}
+            Self::Write(level) => {
+                if pin.is_none() {
+                    *pin = gpio
+                        .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
+                        .ok();
+                }
+                if let Some(pin) = pin {
+                    let _ = pin.write(level);
+                }
+            }
+        }
     }
-    level.or(configure.then_some(FloatOutBoyBeeperLevel::Low))
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -60,38 +67,59 @@ pub(super) fn maybe_store_odometer_backup(
     backup_odometer: &mut OdometerMeters,
     backup_failed_at: &mut Option<SystemInstant>,
 ) {
-    let current_odometer = firmware.telemetry().odometer();
-    if current_odometer.as_meters() < backup_odometer.as_meters() {
-        *backup_odometer = current_odometer;
-        return;
-    }
-    let distance_exceeded = current_odometer
-        .as_meters()
-        .saturating_sub(backup_odometer.as_meters())
-        > BACKUP_DISTANCE_METERS;
-    let cooldown_elapsed = backup_failed_at
-        .is_none_or(|failed_at| now.wrapping_duration_since(failed_at) > BACKUP_RETRY_COOLDOWN);
-    if distance_exceeded
-        && cooldown_elapsed
-        && let Some(proof) = state.prove_parked_for_backup(now, should_terminate)
+    if let Some(backup) = DueBackup::check(
+        firmware.telemetry().odometer(),
+        now,
+        backup_odometer,
+        backup_failed_at,
+    ) && let Some(proof) = state.prove_parked_for_backup(now, should_terminate)
     {
+        backup.store(proof, io, firmware);
+    }
+}
+
+/// The distance and retry window are fixed until this tick's attempt is consumed.
+struct DueBackup<'a> {
+    now: SystemInstant,
+    baseline: &'a mut OdometerMeters,
+    failed_at: &'a mut Option<SystemInstant>,
+}
+
+impl<'a> DueBackup<'a> {
+    fn check(
+        current: OdometerMeters,
+        now: SystemInstant,
+        baseline: &'a mut OdometerMeters,
+        failed_at: &'a mut Option<SystemInstant>,
+    ) -> Option<Self> {
+        let Some(distance) = current.as_meters().checked_sub(baseline.as_meters()) else {
+            *baseline = current;
+            return None;
+        };
+        (distance > BACKUP_DISTANCE_METERS
+            && failed_at
+                .is_none_or(|then| now.wrapping_duration_since(then) > BACKUP_RETRY_COOLDOWN))
+        .then_some(Self {
+            now,
+            baseline,
+            failed_at,
+        })
+    }
+
+    fn store(self, proof: state::ParkedBackupProof, io: &mut FirmwareEffects, firmware: Firmware) {
         if state::store_backup_when_parked(io, proof).is_ok() {
-            *backup_odometer = firmware.telemetry().odometer();
-            *backup_failed_at = None;
+            *self.baseline = firmware.telemetry().odometer();
+            *self.failed_at = None;
         } else {
-            *backup_failed_at = Some(now);
+            *self.failed_at = Some(self.now);
             let _ = io.log_cstr(c"backup fail");
         }
     }
 }
 
-#[derive(Default)]
 struct MainTickOutputs {
-    beeper_configured: bool,
-    beeper_level: Option<FloatOutBoyBeeperLevel>,
     audio: Option<FloatOutBoyHapticAudioCommand>,
     recorder_trigger: Option<state::DataRecorderTrigger>,
-    recorder_sample_rate: Option<vescpkg_rs::SampleRate>,
     alert_level: Option<FloatOutBoyBeeperLevel>,
 }
 
@@ -102,14 +130,13 @@ fn prepare_main_thread_state_tick_at(
     input: ControllerInputSnapshot,
     sample: &state::MainSample,
     system_time_ticks: SystemInstant,
-    outputs: &mut MainTickOutputs,
-) {
+) -> MainTickOutputs {
     let age = match input.source() {
         ControllerInputSource::Disabled => VescSeconds::ZERO,
         _ => firmware.clock().high_res_elapsed_since(input.sampled_at()),
     };
     state.refresh_controller_input(input, system_time_ticks, age);
-    outputs.alert_level = state.beeper.tick_at(system_time_ticks);
+    let alert_level = state.beeper.tick_at(system_time_ticks);
     let effects = state.refresh_main_loop_runtime_state_elapsed(
         sample,
         &firmware.imu(),
@@ -119,9 +146,11 @@ fn prepare_main_thread_state_tick_at(
     if let Some(kind) = effects.restore {
         state.queue_config_restore(kind);
     }
-    outputs.audio = effects.audio;
-    outputs.recorder_trigger = effects.recorder_trigger;
-    outputs.recorder_sample_rate = state.take_changed_imu_filter_frequency();
+    MainTickOutputs {
+        audio: effects.audio,
+        recorder_trigger: effects.recorder_trigger,
+        alert_level,
+    }
 }
 
 #[cfg(test)]
@@ -134,26 +163,13 @@ pub(super) fn prepare_main_thread_state_tick(
     Option<FloatOutBoyBeeperLevel>,
     Option<FloatOutBoyHapticAudioCommand>,
     Option<state::DataRecorderTrigger>,
-    Option<vescpkg_rs::SampleRate>,
 ) {
     // A callback can commit during sampling. Read time under exclusive ownership
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
-    let mut outputs = MainTickOutputs::default();
-    prepare_main_thread_state_tick_at(
-        state,
-        firmware,
-        input,
-        sample,
-        system_time_ticks,
-        &mut outputs,
-    );
-    (
-        outputs.alert_level,
-        outputs.audio,
-        outputs.recorder_trigger,
-        outputs.recorder_sample_rate,
-    )
+    let outputs =
+        prepare_main_thread_state_tick_at(state, firmware, input, sample, system_time_ticks);
+    (outputs.alert_level, outputs.audio, outputs.recorder_trigger)
 }
 
 struct MainStartupOutcome {
@@ -170,20 +186,13 @@ fn run_main_thread_startup(
     io: &mut FirmwareEffects,
 ) -> Option<MainStartupOutcome> {
     let startup_time = firmware.clock().now();
-    let configure_beeper = shared.main_state.with_mut(&mut seed.main_state, |state| {
+    let beeper = shared.main_state.with_mut(&mut seed.main_state, |state| {
         state.begin_startup_configure(io, startup_time);
         state.imu_timeout.init(startup_time);
-        state.should_configure_beeper_on_startup()
+        state.beeper_output(false, None)
     })?;
     let mut beeper_pin = None;
-    if configure_beeper
-        && let Ok(mut pin) = firmware
-            .gpio()
-            .into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
-    {
-        let _ = pin.write(FloatOutBoyBeeperLevel::Low);
-        beeper_pin = Some(pin);
-    }
+    beeper.apply(firmware.gpio(), &mut beeper_pin);
     state::migrate_legacy_firmware_imu_settings(io);
     let imu_frequency = firmware.settings().imu_sample_rate();
     let frequency_epoch = firmware.clock().now();
@@ -197,7 +206,7 @@ fn run_main_thread_startup(
             let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
             (rate, shared.publish_ready(state, seed.tx, frequency_epoch))
         })?;
-    shared.configure_data_recorder_sample_rate(imu_filter_frequency, io);
+    shared.update_recorder(state::DataRecorderOperation::Rate(imu_filter_frequency), io);
     shared.signal_startup();
     Some(MainStartupOutcome {
         main_state: seed.main_state,
@@ -241,29 +250,6 @@ impl FloatOutBoyMainWorker {
         }
     }
 
-    fn apply_beeper_output(
-        &mut self,
-        gpio: vescpkg_rs::Gpio,
-        configured: bool,
-        level: Option<FloatOutBoyBeeperLevel>,
-    ) {
-        if !configured {
-            self.beeper_pin = None;
-            return;
-        }
-        if self.beeper_pin.is_none()
-            && let Ok(pin) =
-                gpio.into_digital_output(DigitalPin::PPM, vescpkg_rs::DigitalOutputMode::Output)
-        {
-            self.beeper_pin = Some(pin);
-        }
-        if let Some(level) = level
-            && let Some(pin) = &mut self.beeper_pin
-        {
-            let _ = pin.write(level);
-        }
-    }
-
     fn run_tick(
         &mut self,
         shared: &FloatOutBoyShared,
@@ -277,31 +263,21 @@ impl FloatOutBoyMainWorker {
             elapsed,
         };
 
-        // Physical inputs are sampled before taking `main_state`. `refresh_controller_input`
-        // drops a sample whose source no longer matches the committed config.
-        let source = shared.runtime_flags().controller_input_source();
-        let input = match source {
-            ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
-            source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
-                firmware.clock().high_res_now()
-            }),
-        };
-        // Drain any IMU recorder samples from the preceding 2 ms window against
-        // the ride snapshot that was live when they fired, before Main updates it.
-        shared.try_drain_recorder_queue(io);
-
-        let check_freq = self.freq_check_counter == 0;
-        self.freq_check_counter = self
-            .freq_check_counter
-            .wrapping_add(1)
-            .wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
-
-        let mut outputs = MainTickOutputs {
-            beeper_configured: self.beeper_pin.is_some(),
-            ..MainTickOutputs::default()
-        };
+        let phase = self.freq_check_counter;
+        self.freq_check_counter = phase.wrapping_add(1).wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
         let clock = firmware.clock();
-        let _ = shared.main_state.with_mut(&mut self.main_state, |state| {
+        let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
+            // Sample the owned configuration before draining edits. Commit still
+            // rejects a stale sample or a source changed during the drain.
+            let source = state.controller_input_source();
+            let input = match source {
+                ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
+                source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
+                    firmware.clock().high_res_now()
+                }),
+            };
+            // Pair queued IMU frames with the previous tick before ingesting new inputs.
+            shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();
             let should_terminate = firmware.threads().should_terminate();
             let wrote_in_drain = drain_main_inputs(
@@ -313,11 +289,13 @@ impl FloatOutBoyMainWorker {
                 drain_now,
                 should_terminate,
             );
-            shared.with_imu_sample(|sample| state.ingest_imu_telemetry(sample));
+            // Poll on the first tick, then every 32 ms, independent of LED retries.
+            let configured = (phase == 0).then(|| firmware.settings().imu_sample_rate());
+            let rate = state.refresh_imu_telemetry(shared, configured, drain_now);
             // Read time after ingesting IMU telemetry so a sample committed
             // during sampling or drain cannot appear to be in the future.
             let now = clock.now();
-            prepare_main_thread_state_tick_at(state, firmware, input, &sample, now, &mut outputs);
+            let outputs = prepare_main_thread_state_tick_at(state, firmware, input, &sample, now);
             let wrote_in_persistence =
                 execute_pending_persistence(state, io, now, should_terminate);
             if !wrote_in_drain && !wrote_in_persistence {
@@ -331,30 +309,39 @@ impl FloatOutBoyMainWorker {
                     &mut self.backup_failed_at,
                 );
             }
-            if check_freq
-                && let Some(rate) = state.check_frequency_tracking(state.is_running(), now)
-            {
-                outputs.recorder_sample_rate = Some(rate);
+            // Stagger the two tracker checks without changing their cadence.
+            if phase.is_multiple_of(FREQUENCY_CHECK_SPACING) {
+                let running = state.is_running();
+                if phase == 0 {
+                    state.check_main_frequency(running, now);
+                } else {
+                    state.request_imu_frequency_check(running, now);
+                }
             }
-            outputs.beeper_level =
-                take_beeper_output(state, &mut outputs.beeper_configured, outputs.alert_level);
+            let level = state.beeper.take_level().or(outputs.alert_level);
+            let beeper = state.beeper_output(self.beeper_pin.is_some(), level);
             self.publisher.publish_tick(shared, state, now);
+            let operation = match outputs.recorder_trigger {
+                Some(state::DataRecorderTrigger::Start) => {
+                    Some(state::DataRecorderOperation::Start { rate })
+                }
+                Some(state::DataRecorderTrigger::Stop) => {
+                    Some(state.data_recorder_stop_operation(rate))
+                }
+                None => rate.map(state::DataRecorderOperation::Rate),
+            };
+            if let Some(operation) = operation {
+                shared.update_recorder(operation, io);
+            }
+            (outputs.audio, beeper)
         });
 
-        if let Some(rate) = outputs.recorder_sample_rate {
-            shared.configure_data_recorder_sample_rate(rate, io);
+        if let Some((audio, beeper)) = effects {
+            if let Some(command) = audio {
+                command.apply(firmware.audio());
+            }
+            beeper.apply(firmware.gpio(), &mut self.beeper_pin);
         }
-        if let Some(trigger) = outputs.recorder_trigger {
-            shared.trigger_data_recorder(trigger, io);
-        }
-        if let Some(command) = outputs.audio {
-            command.apply(firmware.audio());
-        }
-        self.apply_beeper_output(
-            firmware.gpio(),
-            outputs.beeper_configured,
-            outputs.beeper_level,
-        );
     }
 }
 

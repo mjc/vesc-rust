@@ -4,16 +4,13 @@ use super::realtime::{
 };
 use super::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use crate::leds::FloatOutBoyLedMode;
-use refloat_protocol::Capabilities;
-#[cfg(test)]
-use refloat_protocol::INFO_V2_BODY_LEN;
-use vesc_protocol::buffer::{BeWriter, CursorError};
-use vescpkg_rs::SYSTEM_TICK_RATE_HZ;
+use refloat_protocol::{Capabilities, INFO_V2_BODY_LEN};
+use vesc_protocol::buffer::CursorError;
+use vescpkg_rs::{SYSTEM_TICK_RATE_HZ, VescMessage};
 
 // Float Out Boy v1.2.1 `cmd_info` writes this version-2 response shape at
 // `third_party/float-out-boy/src/main.c:2070-2139`.
 /// Length of the FOB version-2 package-info response.
-#[cfg(test)]
 pub const FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN: usize = 2 + INFO_V2_BODY_LEN;
 // The pinned cutoff writes this counted realtime-data ID-list packet.
 /// Length of the FOB realtime-data ID-list response.
@@ -29,6 +26,44 @@ const FLOAT_OUT_BOY_PATCH_VERSION: u8 = 0;
 const FLOAT_OUT_BOY_BUILD_NUMBER: u8 = 0;
 const FLOAT_OUT_BOY_GIT_HASH: u32 =
     u32::from_be_bytes(*include_bytes!(concat!(env!("OUT_DIR"), "/revision.bin")));
+
+#[derive(VescMessage)]
+#[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::Info.id(), 2])]
+struct InfoV2 {
+    flags: u8,
+    name: [u8; 20],
+    version: [u8; 3],
+    suffix: [u8; 20],
+    git_hash: u32,
+    tick_rate: u32,
+    capabilities: u32,
+    extra_flags: u8,
+}
+
+const _: () = assert!(InfoV2::WIRE_LEN == FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN);
+
+/// Whether the request selects the known version-2 or fallback metadata reply.
+/// Version 1 is the only request that uses the legacy five-byte response.
+#[derive(Clone, Copy)]
+pub(crate) enum InfoRequest {
+    Legacy,
+    V2 { flags: u8 },
+}
+
+impl InfoRequest {
+    pub(crate) fn parse(payload: &[u8]) -> Self {
+        match payload {
+            [] | [1, ..] => Self::Legacy,
+            [2, flags, ..] => Self::V2 { flags: *flags },
+            _ => Self::V2 { flags: 0 },
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn info_request_uses_v2_response(request_payload: &[u8]) -> bool {
+    matches!(InfoRequest::parse(request_payload), InfoRequest::V2 { .. })
+}
 
 const fn build_realtime_data_ids_response() -> [u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN] {
     let mut bytes = [0; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN];
@@ -56,6 +91,7 @@ vescpkg_rs::firmware_section_static!(
 /// # Errors
 ///
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
+#[cfg(test)]
 pub fn encode_float_out_boy_info_response_into(
     request_payload: &[u8],
     hardware_led_mode: u8,
@@ -64,32 +100,49 @@ pub fn encode_float_out_boy_info_response_into(
     gnss_capable: bool,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
-    let version = request_payload.first().copied().unwrap_or(1);
+    encode_info_response(
+        InfoRequest::parse(request_payload),
+        hardware_led_mode,
+        internal_leds_capable,
+        data_recorder_capable,
+        gnss_capable,
+        out,
+    )
+}
+
+pub(crate) fn encode_info_response(
+    request: InfoRequest,
+    hardware_led_mode: u8,
+    internal_leds_capable: bool,
+    data_recorder_capable: bool,
+    gnss_capable: bool,
+    out: &mut [u8],
+) -> Result<usize, CursorError> {
     let hardware_led_mode =
         FloatOutBoyLedMode::try_from(hardware_led_mode).unwrap_or(FloatOutBoyLedMode::Off);
-    let mut writer = BeWriter::new(out);
-    if version == 1 {
-        let legacy_led_type = if hardware_led_mode.id() & 0x2 == 0 {
-            hardware_led_mode.id()
-        } else {
-            3
-        };
-        writer.write_bytes(&[
-            FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-            FloatOutBoyAppDataCommand::Info.id(),
-            FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
-            FLOAT_OUT_BOY_BUILD_NUMBER,
-            legacy_led_type,
-        ])?;
-        return Ok(writer.written());
-    }
+    let flags = match request {
+        InfoRequest::Legacy => {
+            let legacy_led_type = if hardware_led_mode.id() & 0x2 == 0 {
+                hardware_led_mode.id()
+            } else {
+                3
+            };
+            let error = CursorError::new(out.len(), 5);
+            let frame = out.first_chunk_mut::<5>().ok_or(error)?;
+            *frame = [
+                FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
+                FloatOutBoyAppDataCommand::Info.id(),
+                FLOAT_OUT_BOY_MAJOR_VERSION * 10 + FLOAT_OUT_BOY_MINOR_VERSION,
+                FLOAT_OUT_BOY_BUILD_NUMBER,
+                legacy_led_type,
+            ];
+            return Ok(frame.len());
+        }
+        InfoRequest::V2 { flags } => flags,
+    };
 
     // Unknown versions use the highest known response with flags cleared,
     // matching upstream's `default` arm.
-    let flags = match request_payload {
-        [2, flags, ..] => *flags,
-        _ => 0,
-    };
     // Upstream derives capabilities from data-recorder, LED config, and GNSS at
     // `third_party/float-out-boy/src/main.c:2462-2478`. Bit 0 is the LED
     // surface, bit 1 is the external LCM surface, and bit 2 is GNSS availability.
@@ -107,25 +160,22 @@ pub fn encode_float_out_boy_info_response_into(
     if data_recorder_capable {
         capabilities |= Capabilities::DATA_RECORDER;
     }
-    // Upstream currently sends zero `extra_flags` at `third_party/float-out-boy/src/main.c:2134-2135`.
-    writer.write_bytes(&[
-        FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID,
-        FloatOutBoyAppDataCommand::Info.id(),
-        2,
+    InfoV2 {
         flags,
-    ])?;
-    writer.write_bytes(&FLOAT_OUT_BOY_PACKAGE_NAME)?;
-    writer.write_bytes(&[
-        FLOAT_OUT_BOY_MAJOR_VERSION,
-        FLOAT_OUT_BOY_MINOR_VERSION,
-        FLOAT_OUT_BOY_PATCH_VERSION,
-    ])?;
-    writer.write_bytes(&FLOAT_OUT_BOY_VERSION_SUFFIX)?;
-    writer.write_u32(FLOAT_OUT_BOY_GIT_HASH)?;
-    writer.write_u32(SYSTEM_TICK_RATE_HZ)?;
-    writer.write_u32(capabilities.bits())?;
-    writer.write_u8(0)?;
-    Ok(writer.written())
+        name: FLOAT_OUT_BOY_PACKAGE_NAME,
+        version: [
+            FLOAT_OUT_BOY_MAJOR_VERSION,
+            FLOAT_OUT_BOY_MINOR_VERSION,
+            FLOAT_OUT_BOY_PATCH_VERSION,
+        ],
+        suffix: FLOAT_OUT_BOY_VERSION_SUFFIX,
+        git_hash: FLOAT_OUT_BOY_GIT_HASH,
+        tick_rate: SYSTEM_TICK_RATE_HZ,
+        capabilities: capabilities.bits(),
+        extra_flags: 0,
+    }
+    .encode(out)
+    .ok_or(CursorError::new(out.len(), InfoV2::WIRE_LEN))
 }
 
 /// Write FOB's counted realtime-data identifier lists directly into `out`.
@@ -140,9 +190,12 @@ pub fn write_float_out_boy_realtime_data_ids_response(
     // and sends it with `SEND_APP_DATA` at `third_party/float-out-boy/src/main.c:1876-1901`.
     // Copy straight into the caller's reply buffer so firmware never reads the
     // package static directly and the callback stack avoids a 386 B staging copy.
-    let mut writer = BeWriter::new(out);
-    writer.write_bytes(&FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_BYTES)?;
-    Ok(writer.written())
+    let error = CursorError::new(out.len(), FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN);
+    let frame = out
+        .first_chunk_mut::<FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN>()
+        .ok_or(error)?;
+    *frame = FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_BYTES;
+    Ok(frame.len())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::{
     FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN, FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN,
-    SYSTEM_TICK_RATE_HZ, encode_float_out_boy_info_response_into,
+    SYSTEM_TICK_RATE_HZ, encode_float_out_boy_info_response_into, info_request_uses_v2_response,
     write_float_out_boy_realtime_data_ids_response,
 };
 
@@ -95,6 +95,14 @@ fn unknown_info_version_uses_v2_without_echoing_flags() {
 }
 
 #[test]
+fn info_version_selection_keeps_unknown_versions_on_lazy_v2_path() {
+    assert!(!info_request_uses_v2_response(&[]));
+    assert!(!info_request_uses_v2_response(&[1]));
+    assert!(info_request_uses_v2_response(&[2]));
+    assert!(info_request_uses_v2_response(&[99, 0xff]));
+}
+
+#[test]
 fn info_v2_advertises_only_an_operational_recorder() {
     let bytes = encode_info(&[2, 0], 0, false, true, false);
 
@@ -117,11 +125,24 @@ fn info_v2_advertises_only_an_operational_recorder() {
 
 #[test]
 fn metadata_encoders_reject_short_output_buffers() {
-    let mut short_info = [0_u8; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN - 1];
-    assert!(
-        encode_float_out_boy_info_response_into(&[2, 0], 0, false, false, false, &mut short_info)
-            .is_err()
-    );
+    for (version, width) in [(1, 5), (2, FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN)] {
+        for available in 0..width {
+            let mut buf = [0xaa; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN];
+            let result = encode_float_out_boy_info_response_into(
+                &[version, 0],
+                0,
+                false,
+                false,
+                false,
+                &mut buf[..available],
+            );
+            assert_eq!(
+                result,
+                Err(vesc_protocol::CursorError::new(available, width))
+            );
+            assert_eq!(buf, [0xaa; FLOAT_OUT_BOY_INFO_RESPONSE_V2_LEN]);
+        }
+    }
     let mut short_ids = [0_u8; FLOAT_OUT_BOY_REALTIME_DATA_IDS_RESPONSE_LEN - 1];
     assert!(write_float_out_boy_realtime_data_ids_response(&mut short_ids).is_err());
 }

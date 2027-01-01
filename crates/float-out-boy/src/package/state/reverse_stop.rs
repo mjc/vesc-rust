@@ -30,12 +30,25 @@ impl Ramp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum RampState {
+    Ramping { progress: f32, ramp: Ramp },
+    Completed(f32),
+}
+
+impl RampState {
+    fn progress(self) -> f32 {
+        match self {
+            Self::Ramping { progress, .. } | Self::Completed(progress) => progress,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ReverseStop {
     start_setpoint: Angle,
     target_setpoint: Angle,
     start_distance_meters: f32,
-    ramp: Option<Ramp>,
-    progress: f32,
+    ramp: RampState,
     timer: SystemInstant,
 }
 
@@ -48,8 +61,7 @@ impl ReverseStop {
                 start_distance_meters: vescpkg_rs::pin_init::zeroed(),
                 timer: vescpkg_rs::pin_init::zeroed(),
             },
-            ramp: None,
-            progress: 1.0,
+            ramp: RampState::Completed(1.0),
         })
     }
 
@@ -58,8 +70,7 @@ impl ReverseStop {
             start_setpoint: Angle::ZERO,
             target_setpoint: Angle::ZERO,
             start_distance_meters: 0.0,
-            ramp: None,
-            progress: 1.0,
+            ramp: RampState::Completed(1.0),
             timer: SystemInstant::from_ticks(0),
         }
     }
@@ -81,15 +92,20 @@ impl ReverseStop {
         elapsed: VescSeconds,
     ) {
         let distance_meters = distance.as_meters();
-        if (!enabled || erpm.as_revolutions_per_minute() > ENTRY_ERPM) && self.progress >= 1.0 {
+        if (!enabled || erpm.as_revolutions_per_minute() > ENTRY_ERPM)
+            && self.ramp.progress() >= 1.0
+        {
             self.start_distance_meters = distance_meters;
             return;
         }
 
         let new_distance = distance_meters - self.start_distance_meters;
-        let distance_diff = self.ramp.map_or(new_distance, |ramp| {
-            (new_distance - ramp.current) * source_sign(ramp.target)
-        });
+        let distance_diff = match self.ramp {
+            RampState::Ramping { ramp, .. } => {
+                (new_distance - ramp.current) * source_sign(ramp.target)
+            }
+            RampState::Completed(_) => new_distance,
+        };
 
         if distance_diff < -2.0 * MOTOR_STEP_DISTANCE_METERS {
             self.target_setpoint = if self.target_setpoint.is_positive() {
@@ -99,13 +115,18 @@ impl ReverseStop {
             };
             self.start_setpoint = setpoint;
             self.start_distance_meters = distance_meters;
-            self.ramp = Ramp::between(setpoint, self.target_setpoint);
-            self.progress = if self.ramp.is_some() { 0.0 } else { 1.0 };
+            self.ramp = Ramp::between(setpoint, self.target_setpoint).map_or(
+                RampState::Completed(1.0),
+                |ramp| RampState::Ramping {
+                    progress: 0.0,
+                    ramp,
+                },
+            );
             self.timer = now;
             return;
         }
 
-        let Some(ramp) = &mut self.ramp else {
+        let RampState::Ramping { ramp, progress } = &mut self.ramp else {
             if distance_diff > 0.0 {
                 self.start_distance_meters = distance_meters;
             }
@@ -117,11 +138,11 @@ impl ReverseStop {
         }
         let target_progress = ramp.current / ramp.target;
         let alpha = vesc_units::numeric::ema_alpha_elapsed(Frequency::from_hertz(3.0), elapsed);
-        self.progress += alpha * (target_progress - self.progress);
+        *progress += alpha * (target_progress - *progress);
 
-        if self.progress >= 1.0 {
+        if *progress >= 1.0 {
             // Keep the actual progress (including overshoot) for the fault timer.
-            self.ramp = None;
+            self.ramp = RampState::Completed(*progress);
         }
         if !self.target_setpoint.is_positive()
             || setpoint.as_degrees() < TIMER_ANGLE_THRESHOLD_DEGREES
@@ -132,7 +153,7 @@ impl ReverseStop {
 
     pub(super) fn setpoint(self) -> Angle {
         self.start_setpoint
-            .lerp(self.target_setpoint, self.progress.clamp(0.0, 1.0))
+            .lerp(self.target_setpoint, self.ramp.progress().clamp(0.0, 1.0))
     }
 
     pub(super) fn blocks_push_start(enabled: bool, motor_erpm: Rpm) -> bool {
@@ -140,7 +161,7 @@ impl ReverseStop {
     }
 
     pub(super) fn active(self) -> bool {
-        self.target_setpoint.is_positive() || self.progress < 1.0
+        self.target_setpoint.is_positive() || self.ramp.progress() < 1.0
     }
 
     pub(super) fn should_enter(self, enabled: bool) -> bool {
@@ -162,9 +183,10 @@ impl ReverseStop {
     }
 
     fn should_stop(self, now: SystemInstant) -> bool {
-        let threshold = VescSeconds::from_seconds(3.0 - 2.0 * self.progress);
+        let progress = self.ramp.progress();
+        let threshold = VescSeconds::from_seconds(3.0 - 2.0 * progress);
         now.wrapping_duration_since(self.timer) > threshold.saturating_to_ticks()
-            || self.target_setpoint.is_positive() && self.progress >= 1.0
+            || self.target_setpoint.is_positive() && progress >= 1.0
     }
 }
 

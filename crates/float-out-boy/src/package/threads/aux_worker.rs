@@ -1,18 +1,18 @@
-//! Aux drives LED hardware and refreshes motor settings and IMU rates.
+//! Aux drives LED hardware and refreshes motor settings.
 
-use super::{AuxEvent, AuxLedState};
+use super::AuxLedState;
 use crate::config::decode_led_update_into;
+use crate::leds::LedRunState;
 use crate::leds::{
     FloatOutBoyHardwareLedsConfig, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
     FloatOutBoyLedsConfig,
 };
 use crate::package::FloatOutBoyShared;
-use crate::package::state::InternalLedStepOutcome;
 use crate::package::state::{AuxWorkerSeed, snapshot_motor_config};
-use crate::protocol::FloatOutBoyRunState;
+use crate::package::state::{InternalLedStepOutcome, LedFramePhase};
 use core::time::Duration;
 use vescpkg_rs::FirmwareThreads;
-use vescpkg_rs::{Firmware, FirmwareEffects, SampleRate, SystemInstant, ThreadPriority};
+use vescpkg_rs::{Firmware, FirmwareEffects, SystemInstant, ThreadPriority};
 
 // C map: `LEDS_REFRESH_RATE` is `30` at `third_party/float-out-boy/src/leds.h:26`;
 // `aux_thd` sleeps `1e6 / LEDS_REFRESH_RATE` at `third_party/float-out-boy/src/main.c:1155`.
@@ -59,22 +59,26 @@ enum LedAction {
     ReplaceOpen,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LedPublication {
+    Proceed,
+    Backpressured,
+    RetryRefresh,
+}
+
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn decode_led_config_into(
     shared: &FloatOutBoyShared,
     hardware_out: Option<&mut FloatOutBoyHardwareLedsConfig>,
     effects_out: &mut FloatOutBoyLedsConfig,
-) -> bool {
-    let decoded = shared.active_config.read_with(|words| {
-        words.with_bytes_le(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))
-    });
-    if decoded != Some(true) {
-        return false;
-    }
+) -> Option<()> {
+    shared
+        .active_config
+        .read_with(|bytes| decode_led_update_into(bytes, effects_out, hardware_out))??;
     let flags = shared.runtime_flags();
     effects_out.on = flags.lights_enabled();
     effects_out.headlights_on = flags.headlights_enabled();
-    true
+    Some(())
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -82,18 +86,16 @@ pub(super) fn read_led_frame(
     shared: &FloatOutBoyShared,
     mail: &AuxLedState,
     firmware: Firmware,
-) -> Option<FloatOutBoyLedUpdate> {
+) -> Option<FloatOutBoyLedUpdate<LedRunState>> {
     let mut ride = core::mem::MaybeUninit::uninit();
     let (data, _) = shared.ride_telemetry.read_into_uninit(&mut ride)?;
     let ride_state = data.ride_state();
-    if ride_state.run_state() == FloatOutBoyRunState::Startup {
-        return None;
-    }
+    let run_state = LedRunState::new(ride_state.run_state())?;
     let telemetry = firmware.telemetry();
     let (motor_current_saturation, battery_current_saturation) =
         data.current_saturations(mail.motor_limits, mail.battery_limits);
     Some(FloatOutBoyLedUpdate {
-        run_state: ride_state.run_state(),
+        run_state,
         mode: ride_state.mode(),
         travel_direction: if ride_state.darkride().is_active() {
             FloatOutBoyLedTravelDirection::Reversed
@@ -124,24 +126,29 @@ pub(crate) struct FloatOutBoyAuxWorker {
     last_confirm_seq: u32,
     last_operational: Option<bool>,
     pending_led: Option<InternalLedStepOutcome>,
-    last_imu_sample_rate: SampleRate,
 }
 
 impl FloatOutBoyAuxWorker {
-    fn push_event(&mut self, shared: &FloatOutBoyShared, event: AuxEvent) -> bool {
-        shared
-            .aux_events
-            .push(&mut self.seed.aux_event_tx, event)
-            .is_ok()
-    }
-
     // Keep the result until Main accepts it. Repeating the driver action
     // would open hardware twice or lose the failed-close confirmation.
-    fn publish_led_result(&mut self, shared: &FloatOutBoyShared, outcome: InternalLedStepOutcome) {
-        if self.push_event(shared, AuxEvent::LedHardware(outcome)) {
-            self.last_operational = Some(outcome.operational);
-        } else {
+    fn publish_led_result(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        outcome: InternalLedStepOutcome,
+    ) -> LedPublication {
+        if shared
+            .aux_events
+            .push(&mut self.seed.aux_event_tx, outcome)
+            .is_err()
+        {
             self.pending_led = Some(outcome);
+            return LedPublication::Backpressured;
+        }
+        self.last_operational = Some(outcome.operational);
+        if outcome.retry_refresh {
+            LedPublication::RetryRefresh
+        } else {
+            LedPublication::Proceed
         }
     }
 
@@ -160,60 +167,44 @@ impl FloatOutBoyAuxWorker {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn run_led_step(
-        &mut self,
-        shared: &FloatOutBoyShared,
-        firmware: Firmware,
-        system_time_ticks: SystemInstant,
-    ) {
+    fn run_led_step(&mut self, shared: &FloatOutBoyShared, firmware: Firmware) {
         #[cfg(not(feature = "alloc"))]
         let dma_buffer = Some(&shared.led_dma);
         #[cfg(feature = "alloc")]
         let dma_buffer = None;
-        if let Some(outcome) = self.pending_led.take() {
-            self.publish_led_result(shared, outcome);
-            if self.pending_led.is_some() || outcome.retry_refresh {
-                return;
-            }
-        }
-        let imu_sample_rate = firmware.settings().imu_sample_rate();
-        if imu_sample_rate != self.last_imu_sample_rate
-            && self.push_event(
-                shared,
-                AuxEvent::ImuRate {
-                    rate: imu_sample_rate,
-                    at: system_time_ticks,
-                },
-            )
+        if let Some(outcome) = self.pending_led.take()
+            && self.publish_led_result(shared, outcome) != LedPublication::Proceed
         {
-            self.last_imu_sample_rate = imu_sample_rate;
+            return;
         }
-
         let _ = shared.main_to_aux.read_with(|mail| {
             let action = self.select_led_action(mail);
             let confirmation = (mail.confirmation_seq != self.last_confirm_seq)
                 .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
 
-            let replaced = mail.replace_seq != self.last_replace_seq;
+            let replaced = match action {
+                LedAction::ReplaceOpen | LedAction::Close => true,
+                LedAction::UpdateEffects | LedAction::None => false,
+            };
             let Some(outcome) = shared
                 .aux_leds
                 .with_mut(&mut self.seed.leds_perm, |leds| {
-                    let mut just_opened = false;
+                    let mut phase = LedFramePhase::Draw;
                     let retry_refresh = match action {
                         LedAction::ReplaceOpen | LedAction::UpdateEffects => {
                             let mut hardware = FloatOutBoyHardwareLedsConfig::default();
-                            if !decode_led_config_into(
+                            decode_led_config_into(
                                 shared,
                                 replaced.then_some(&mut hardware),
                                 leds.config_mut(),
-                            ) {
-                                return None;
-                            }
+                            )?;
                             if replaced {
                                 if !leds.close_driver() {
                                     return Some(leds.step_outcome(confirmation, true));
                                 }
-                                just_opened = leds.open_with_hardware(&hardware, dma_buffer);
+                                if leds.open_with_hardware(&hardware, dma_buffer) {
+                                    phase = LedFramePhase::Latch;
+                                }
                             }
                             false
                         }
@@ -222,16 +213,10 @@ impl FloatOutBoyAuxWorker {
                     };
 
                     if !retry_refresh {
-                        let frame = leds
-                            .needs_frame()
-                            .then(|| read_led_frame(shared, mail, firmware))
-                            .flatten();
-                        let current_time = if frame.is_some() {
-                            firmware.clock().uptime().as_seconds()
-                        } else {
-                            0.0
-                        };
-                        leds.render_step(confirmation, frame.as_ref(), current_time, just_opened);
+                        leds.render_step(confirmation, phase, || {
+                            let frame = read_led_frame(shared, mail, firmware)?;
+                            Some((frame, firmware.clock().uptime()))
+                        });
                     }
 
                     Some(leds.step_outcome(confirmation, retry_refresh))
@@ -289,7 +274,6 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
             last_confirm_seq: 0,
             last_operational: None,
             pending_led: None,
-            last_imu_sample_rate: SampleRate::from_hertz(0.0),
         })
     }
 
@@ -301,7 +285,7 @@ impl vescpkg_rs::Worker<FloatOutBoyShared> for FloatOutBoyAuxWorker {
         _io: &mut FirmwareEffects,
     ) -> Option<Duration> {
         let system_time_ticks = fw.clock().now();
-        self.run_led_step(shared, *fw, system_time_ticks);
+        self.run_led_step(shared, *fw);
         self.housekeeping(shared, *fw, system_time_ticks);
         if fw.threads().should_terminate() {
             let _ = shared.aux_leds.with_mut(&mut self.seed.leds_perm, |leds| {

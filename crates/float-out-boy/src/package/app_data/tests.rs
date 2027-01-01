@@ -14,11 +14,9 @@ use vescpkg_rs::{NoSlowIo, SignedRatio, SystemInstant};
 impl super::FloatOutBoyAppData {
     pub(in crate::package) fn from_perms_for_test(perms: super::AppDataChannelPerms) -> Self {
         Self {
-            lcm: super::lcm::LcmState::new(),
-            lcm_flags: super::LcmSyncFlags::default(),
+            lcm: super::lcm::LcmState::default(),
             main_cmd_tx: perms.main_cmd_tx,
-            lights_override_mask: 0,
-            lights_override_value: 0,
+            pending_lights: super::LedRuntimeOverrides::default(),
             lights_cmd_seq: 0,
             tune_order: 0,
         }
@@ -722,7 +720,7 @@ fn data_recorder_callback_preserves_header_and_paged_data() {
         });
         package
             .shared()
-            .sample_data_recorder(now, &ride, frame, &mut NoSlowIo::new_for_test());
+            .sample_data_recorder(now, &ride, &frame, &mut NoSlowIo::new_for_test());
     }
     enable[4] = 0;
     let _ = package_reply(&package, &enable);

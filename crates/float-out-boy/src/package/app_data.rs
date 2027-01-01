@@ -6,7 +6,8 @@
 mod replies;
 
 use super::FloatOutBoyShared;
-use super::state::{AppDataChannelPerms, lcm, lcm::LcmSyncSnapshot};
+use super::state::lcm::{EnabledLcm, LcmUpdate};
+use super::state::{AppDataChannelPerms, LedRuntimeOverrides, lcm};
 use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
@@ -65,8 +66,12 @@ impl OtherTune {
 pub(in crate::package) enum MainCommand {
     CfgSave,
     CfgRestore,
-    Lock { disabled: bool },
-    Handtest { enabled: bool },
+    Lock {
+        disabled: bool,
+    },
+    Handtest {
+        enabled: bool,
+    },
     Flywheel(FloatOutBoyFlywheelRequest),
     TuneDefaults,
     TuneTilt(TiltTune),
@@ -75,7 +80,10 @@ pub(in crate::package) enum MainCommand {
     ChargingState(ChargingStateCommand),
     Remote(i8),
     AlertsClearFatal,
-    LightsControl { mask: u8, value: u8, seq: u8 },
+    LightsControl {
+        update: LedRuntimeOverrides,
+        seq: u8,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<MainCommand>() <= 16);
@@ -96,29 +104,10 @@ impl MainCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LcmSyncFlags(u8);
-
-impl LcmSyncFlags {
-    fn from_snapshot(sync: LcmSyncSnapshot) -> Self {
-        Self(sync.flags())
-    }
-
-    const fn external_leds_enabled(self) -> bool {
-        self.0 & lcm::LCM_EXTERNAL_LEDS_FLAG != 0
-    }
-
-    const fn lights_off_when_lifted(self) -> bool {
-        self.0 & lcm::LCM_LIGHTS_OFF_LIFTED_FLAG != 0
-    }
-}
-
 pub struct FloatOutBoyAppData {
     lcm: lcm::LcmState,
-    lcm_flags: LcmSyncFlags,
     main_cmd_tx: vescpkg_rs::ProducerPerm<MainCmdProdTag>,
-    lights_override_mask: u8,
-    lights_override_value: u8,
+    pending_lights: LedRuntimeOverrides,
     lights_cmd_seq: u8,
     tune_order: u8,
 }
@@ -129,30 +118,17 @@ impl FloatOutBoyAppData {
     ) -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(FloatOutBoyAppData {
             lcm: lcm::LcmState::init_in_place(),
-            lcm_flags: LcmSyncFlags::default(),
             main_cmd_tx: perms.main_cmd_tx,
-            lights_override_mask: 0,
-            lights_override_value: 0,
+            pending_lights: LedRuntimeOverrides::default(),
             lights_cmd_seq: 0,
             tune_order: 0,
         })
     }
 
     #[inline]
-    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> LcmSyncFlags {
-        let sync = shared.lcm_sync.swap(LcmSyncSnapshot::default());
-        if sync.pending {
-            self.lcm_flags = LcmSyncFlags::from_snapshot(sync);
-            self.lcm.set_configured_brightness(
-                sync.external_leds_enabled,
-                [
-                    sync.riding_brightness,
-                    sync.idle_brightness,
-                    sync.status_brightness,
-                ],
-            );
-        }
-        self.lcm_flags
+    fn sync_lcm(&mut self, shared: &FloatOutBoyShared) -> Option<EnabledLcm<'_>> {
+        let sync = shared.lcm_sync.swap(LcmUpdate::Unchanged);
+        self.lcm.sync(sync)
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -270,49 +246,19 @@ fn handle_lcm_poll_packet(
     reply: &mut vescpkg_rs::AppDataReply<'_>,
     payload: &[u8],
 ) -> bool {
-    let sync = app_data.sync_lcm(shared);
+    let Some(mut lcm) = app_data.sync_lcm(shared) else {
+        return lcm::encode_disabled_poll_reply(reply);
+    };
     let mut ride = core::mem::MaybeUninit::uninit();
     let Some((data, _)) = shared.ride_telemetry.read_into_uninit(&mut ride) else {
         return false;
     };
-    if data.ride_state().run_state() != crate::protocol::FloatOutBoyRunState::Running
-        && sync.lights_off_when_lifted()
-    {
-        shared.with_imu_sample(|sample| *data = data.with_pitch(sample.frame().pitch));
-    }
-    app_data.lcm.encode_poll_reply(
-        sync.external_leds_enabled(),
-        sync.lights_off_when_lifted(),
-        data,
-        payload,
-        telemetry,
-        reply,
-    )
-}
-
-fn handle_lcm_light_info_packet(
-    app_data: &mut FloatOutBoyAppData,
-    shared: &FloatOutBoyShared,
-    reply: &mut vescpkg_rs::AppDataReply<'_>,
-) -> bool {
-    let sync = app_data.sync_lcm(shared);
-    lcm::encode_light_info_reply(
-        sync.external_leds_enabled(),
-        app_data.lcm.brightness(),
-        reply,
-    )
-}
-
-fn handle_lcm_device_info_packet(
-    app_data: &mut FloatOutBoyAppData,
-    shared: &FloatOutBoyShared,
-    reply: &mut vescpkg_rs::AppDataReply<'_>,
-) -> bool {
-    let sync = app_data.sync_lcm(shared);
-    lcm::encode_device_info_reply(
-        sync.external_leds_enabled().then_some(app_data.lcm.name()),
-        reply,
-    )
+    let level = lcm.poll_level(data, || {
+        let mut pitch = data.pitch();
+        shared.with_imu_sample(|sample| pitch = sample.frame().pitch);
+        pitch
+    });
+    lcm.encode_poll_reply(data, level, payload, telemetry, reply)
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -324,46 +270,24 @@ fn handle_lights_control_packet(
 ) -> bool {
     let flags = shared.runtime_flags();
     if flags.lights_cmd_ack() == app_data.lights_cmd_seq {
-        app_data.lights_override_mask = 0;
-        app_data.lights_override_value = 0;
+        app_data.pending_lights = LedRuntimeOverrides::default();
     }
-    if let [_, _, _, mask, value, ..] = payload
-        && *mask != 0
-    {
+    if let Some(update) = LedRuntimeOverrides::parse(payload) {
         let seq = app_data.lights_cmd_seq.wrapping_add(1) & 0x3f;
-        // Only accepted commands can be acknowledged by Main. Preserve any
-        // older pending bits when a newer request cannot enter the queue.
-        if app_data.push_main_cmd(
-            shared,
-            MainCommand::LightsControl {
-                mask: *mask,
-                value: *value,
-                seq,
-            },
-        ) {
-            let bits = *mask & 3;
-            app_data.lights_override_mask |= bits;
-            app_data.lights_override_value =
-                (app_data.lights_override_value & !bits) | (*value & bits);
+        // Only predict updates accepted by Main. A full queue leaves earlier
+        // pending overrides in effect until their acknowledgement arrives.
+        if app_data.push_main_cmd(shared, MainCommand::LightsControl { update, seq }) {
+            app_data.pending_lights.merge(update);
             app_data.lights_cmd_seq = seq;
         }
     }
-    let enabled = if app_data.lights_override_mask & 1 != 0 {
-        app_data.lights_override_value & 1 != 0
-    } else {
-        flags.lights_enabled()
-    };
-    let headlights_enabled = if app_data.lights_override_mask & 2 != 0 {
-        app_data.lights_override_value & 2 != 0
-    } else {
-        flags.headlights_enabled()
-    };
-    reply
-        .write_bytes(&super::state::encode_lights_control_response(
-            enabled,
-            headlights_enabled,
-        ))
-        .is_ok()
+    let status = app_data
+        .pending_lights
+        .resolve(refloat_protocol::LightsStatus {
+            enabled: flags.lights_enabled(),
+            headlights_enabled: flags.headlights_enabled(),
+        });
+    reply.write_bytes(&status.encode_app_data()).is_ok()
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -458,30 +382,34 @@ where
         Command::PrintInfo | Command::Experiment => true,
         Command::RealtimeDataInternalIds => replies::realtime_ids(reply),
         Command::Info => replies::info(shared, ctx.fw, reply, payload),
-        Command::GetRtData => replies::legacy_realtime(shared, reply),
+        Command::GetRtData => replies::legacy_realtime(shared, reply).is_some(),
         Command::RealtimeDataInternal => {
-            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now)
+            replies::realtime_data(shared, *ctx.telemetry, reply, ctx.now).is_some()
         }
         Command::RealtimeData => {
             replies::realtime_selected(shared, ctx.fw, *ctx.telemetry, reply, payload, ctx.now)
+                .is_some()
         }
         Command::GetAllData => crate::protocol::parse_all_data_mode(payload)
             .map_or_else(invalid_length, |mode| {
-                replies::all_data(shared, *ctx.telemetry, reply, mode)
+                replies::all_data(shared, *ctx.telemetry, reply, mode).is_some()
             }),
         Command::AlertsList => handle_alerts_list_packet(shared, *ctx.telemetry, reply, payload),
         Command::LcmPoll => {
             handle_lcm_poll_packet(app_data, shared, *ctx.telemetry, reply, payload)
         }
-        Command::LcmLightInfo => handle_lcm_light_info_packet(app_data, shared, reply),
+        Command::LcmLightInfo => {
+            lcm::encode_light_info_reply(app_data.sync_lcm(shared).as_ref(), reply)
+        }
         Command::LcmLightCtrl => {
-            let sync = app_data.sync_lcm(shared);
-            app_data
-                .lcm
-                .apply_light_control(sync.external_leds_enabled(), payload);
+            if let Some(mut lcm) = app_data.sync_lcm(shared) {
+                lcm.apply_light_control(payload);
+            }
             true
         }
-        Command::LcmDeviceInfo => handle_lcm_device_info_packet(app_data, shared, reply),
+        Command::LcmDeviceInfo => {
+            lcm::encode_device_info_reply(app_data.sync_lcm(shared).as_ref(), reply)
+        }
         Command::LcmGetBattery => lcm::battery(shared, *ctx.telemetry, reply),
         Command::LightsControl => handle_lights_control_packet(app_data, shared, reply, payload),
         Command::DataRecord => handle_phased_data_recorder_packet(shared, ctx.io, reply, payload),

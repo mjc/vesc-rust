@@ -12,7 +12,7 @@ use vescpkg_rs::{DirectionalCurrentLimits, FirmwareMotorTelemetry};
 const CURRENT_FILTER_Q: f32 = 0.707;
 const DEFAULT_CURRENT_FILTER_FREQUENCY: Frequency = Frequency::from_hertz(20.0);
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MotorConfigSnapshot {
     pub(in crate::package) duty_max_with_margin: DutyCycleLimit,
     pub(in crate::package) motor_current_limits: DirectionalCurrentLimits<MotorCurrentLimit>,
@@ -20,9 +20,25 @@ pub(in crate::package) struct MotorConfigSnapshot {
     pub(in crate::package) mosfet_temperature_limit_start: TemperatureLimitStart,
     pub(in crate::package) motor_temperature_limit_start: TemperatureLimitStart,
     pub(in crate::package) battery_cell_count: Option<BatteryCellCount>,
-    pub(in crate::package) motor_torque_constant: Option<crate::motor_torque::MotorTorqueConstant>,
+    pub(in crate::package) motor_torque_constant: crate::motor_torque::MotorTorqueConstant,
     #[cfg(test)]
     pub(in crate::package) initialized: bool,
+}
+
+impl Default for MotorConfigSnapshot {
+    fn default() -> Self {
+        Self {
+            duty_max_with_margin: DutyCycleLimit::default(),
+            motor_current_limits: DirectionalCurrentLimits::default(),
+            battery_current_limits: DirectionalCurrentLimits::default(),
+            mosfet_temperature_limit_start: TemperatureLimitStart::default(),
+            motor_temperature_limit_start: TemperatureLimitStart::default(),
+            battery_cell_count: None,
+            motor_torque_constant: crate::motor_torque::REFLOAT_COMPAT_TORQUE_CONSTANT,
+            #[cfg(test)]
+            initialized: false,
+        }
+    }
 }
 
 pub(super) fn current_filter_frequency(configured: Frequency) -> Frequency {
@@ -52,11 +68,9 @@ pub(in crate::package) fn snapshot_motor_config(
         mosfet_temperature_limit_start: telemetry.mosfet_temperature_limit_start(),
         motor_temperature_limit_start: telemetry.motor_temperature_limit_start(),
         battery_cell_count: telemetry.battery_cell_count(),
-        motor_torque_constant: Some(
-            crate::motor_torque::motor_torque_constant_from_firmware_config(
-                settings.foc_motor_flux_linkage(),
-                settings.motor_pole_count().ok(),
-            ),
+        motor_torque_constant: crate::motor_torque::motor_torque_constant_from_firmware_config(
+            settings.foc_motor_flux_linkage(),
+            settings.motor_pole_count().ok(),
         ),
         #[cfg(test)]
         initialized: true,
@@ -131,7 +145,6 @@ pub(super) fn refresh(
     // Acceleration uses the configured 8 Hz moving-average window, with
     // elapsed time measured by the Main loop for each ERPM difference.
     state.motor_kinematics.motion.record(motor_erpm, elapsed);
-    state.smoothed_motor_erpm = state.motor_kinematics.motion.smoothed_abs_erpm();
     let ride = &mut state.all_data_payloads;
     ride.motor_battery_voltage = BatteryVoltage::new(telemetry.input_voltage.voltage());
     ride.electrical_speed = electrical_speed;

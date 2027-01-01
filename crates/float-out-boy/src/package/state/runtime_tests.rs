@@ -145,17 +145,67 @@ fn startup_ready_beep_count_truncates_and_caps_voltage_deficit_like_float_out_bo
 
 #[test]
 fn startup_balance_filter_uses_firmware_orientation_like_float_out_boy_data_init() {
-    let mut state = FloatOutBoyPackageState::new(RideData::default());
-    state.initialize_balance_filter(ImuOrientation::from_quaternion(
-        ImuQuaternion::from_components(
-            ImuQuaternionW::new(0.995_004_2),
-            ImuQuaternionX::new(0.0),
-            ImuQuaternionY::new(0.099_833_42),
-            ImuQuaternionZ::new(0.0),
-        ),
-    ));
+    use crate::package::test_support::{FloatOutBoyPackageTestExt, stationary_imu_sample};
+    let firmware = FirmwareTest::new();
+    firmware.set_imu_ready(true);
+    let pitch = Angle::from_radians(0.2);
+    firmware.set_imu_orientation(balance_filter_with_pitch(pitch).orientation());
+    let package = firmware
+        .start_package::<crate::FloatOutBoyPackage>()
+        .unwrap();
+    let initial = package.with_state(|state| state.all_data_payloads().balance_pitch());
+    assert!((initial.as_radians() - 0.2).abs() < 1.0e-5);
 
-    assert!((state.test_imu.balance_filter.pitch().as_radians() - 0.2).abs() < 1.0e-5);
+    // The callback should start from the same seed even if firmware moved since startup.
+    firmware.set_imu_orientation(crate::balance::BalanceFilter::default().orientation());
+    assert!(package.dispatch_imu_read(stationary_imu_sample(pitch)));
+    let measured = package
+        .shared()
+        .imu_to_main
+        .try_read()
+        .unwrap()
+        .balance_pitch;
+    assert!((measured.as_radians() - 0.2).abs() < 1.0e-4, "{measured:?}");
+}
+
+#[test]
+fn main_distinguishes_repeated_frames_from_new_publications_at_the_same_tick() {
+    use crate::package::imu_callback::ImuToMainTelemetry;
+    let (shared, mut perms) = super::FloatOutBoyShared::from_state_with_imu_perms_for_test(
+        FloatOutBoyPackageState::default(),
+    );
+    let now = SystemInstant::from_ticks(0);
+    let rate = vescpkg_rs::SampleRate::from_hertz(400.0);
+    let pitch = Angle::from_degrees(5.0);
+    let frame = ImuToMainTelemetry {
+        published: true,
+        pitch,
+        imu_filter_frequency: rate,
+        ..ImuToMainTelemetry::default()
+    };
+    shared.with_state_mut(|state| {
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), None);
+        assert_eq!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+
+        shared.imu_to_main.write_ref(&mut perms.imu_tx, &frame);
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), Some(rate));
+        assert_eq!(state.all_data_payloads.pitch, pitch);
+
+        state.all_data_payloads.pitch = Angle::ZERO;
+        state.imu_timeout = super::ImuTimeoutTracker::Disabled;
+        let setting = vescpkg_rs::SampleRate::from_hertz(500.0);
+        assert_eq!(
+            state.refresh_imu_telemetry(&shared, Some(setting), now),
+            None
+        );
+        assert_eq!(state.all_data_payloads.pitch, Angle::ZERO);
+        assert_eq!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+
+        shared.imu_to_main.write_ref(&mut perms.imu_tx, &frame);
+        assert_eq!(state.refresh_imu_telemetry(&shared, None, now), None);
+        assert_eq!(state.all_data_payloads.pitch, pitch);
+        assert_ne!(state.imu_timeout, super::ImuTimeoutTracker::Disabled);
+    });
 }
 
 #[test]
@@ -212,7 +262,8 @@ fn startup_ready_resets_runtime_vars_like_float_out_boy() {
     // `third_party/float-out-boy/src/main.c:249-252`.
     assert_f32_eq!(payloads.balance_current().current().as_amps(), 0.0);
     assert_f32_eq!(payloads.booster_torque().as_newton_meters(), 0.0);
-    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
+    assert_eq!(state.test_imu.balance, crate::balance::LoopState::default());
+    assert_eq!(state.imu_events.balance_reset_epoch, 1);
     let expected_startup_setpoint = Angle::from_radians(1.2).as_degrees();
     assert!((payloads.setpoints().board().as_degrees() - expected_startup_setpoint).abs() < 0.0001);
     for setpoint in [
@@ -407,7 +458,8 @@ fn ready_engage_resets_runtime_vars_like_float_out_boy() {
     ] {
         assert_f32_eq!(setpoint.as_degrees(), 0.0);
     }
-    assert_eq!(state.balance_loop(), crate::balance::LoopState::default());
+    assert_eq!(state.test_imu.balance, crate::balance::LoopState::default());
+    assert_eq!(state.imu_events.balance_reset_epoch, 1);
     assert_eq!(
         state.motor_kinematics.motion.average(),
         vescpkg_rs::RpmPerSecond::ZERO
@@ -1118,10 +1170,26 @@ fn controller_input_sample_anchors_before_reading_firmware_age() {
     );
 
     assert_eq!(
-        sample.raw_at(VescSeconds::from_seconds(0.299)),
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.299),
+        ),
         Some(SignedRatio::from_ratio_const(0.8))
     );
-    assert_eq!(sample.raw_at(VescSeconds::from_seconds(0.301)), None);
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.301),
+        ),
+        None
+    );
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Ppm,
+            VescSeconds::ZERO,
+        ),
+        None
+    );
     assert_eq!(
         sample.sampled_at(),
         vescpkg_rs::HighResInstant::from_ticks(0)
@@ -1148,7 +1216,10 @@ fn controller_input_sample_ages_from_before_the_firmware_read() {
         vescpkg_rs::HighResInstant::from_ticks(0)
     );
     assert_eq!(
-        sample.raw_at(firmware.clock().high_res_elapsed_since(sample.sampled_at())),
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            firmware.clock().high_res_elapsed_since(sample.sampled_at()),
+        ),
         None
     );
 }
@@ -1168,7 +1239,13 @@ fn controller_input_sample_fails_closed_when_firmware_age_is_unavailable() {
     );
 
     assert_eq!(clock_reads.get(), 1);
-    assert_eq!(sample.raw_at(VescSeconds::from_seconds(0.003)), None);
+    assert_eq!(
+        sample.raw_at(
+            super::remote_control::ControllerInputSource::Remote,
+            VescSeconds::from_seconds(0.003),
+        ),
+        None
+    );
 }
 
 #[test]

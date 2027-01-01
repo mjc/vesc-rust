@@ -1,14 +1,21 @@
 use super::{
     FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuTone, ImuToneCommand,
-    MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
+    MainToImuConfigPayload, MainToImuControl, MainToImuFast,
 };
-use crate::balance::{BalanceFilter, LoopState};
+use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
 use crate::package::FloatOutBoyPackageState;
+use crate::package::motor_control::ParkingBrakeMode;
 use crate::package::test_support::{balance_filter_with_pitch, board, edit_config, run_in_package};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
 use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
+
+impl super::AcceptedSample {
+    pub(in crate::package) fn published_for_test(&self) -> crate::package::state::PublishedImu<'_> {
+        self.frame.published().unwrap()
+    }
+}
 
 impl Default for ImuCore {
     fn default() -> Self {
@@ -20,21 +27,16 @@ impl ImuCore {
     pub(in crate::package) fn new() -> Self {
         use vescpkg_rs::pin_init::PtrPinWith;
         *core::pin::Pin::into_inner(
-            Box::pin_with(Self::default_in_place()).expect("infallible initializer"),
+            Box::pin_with(Self::init_in_place(BalanceFilter::default()))
+                .expect("infallible initializer"),
         )
     }
 
     pub(in crate::package) fn apply_control(&mut self, control: &MainToImuControl) {
-        self.last_control = *control;
-        self.apply_cached_control();
-    }
-
-    pub(in crate::package) fn balance_loop(&self) -> LoopState {
-        self.balance
-    }
-
-    pub(in crate::package) fn set_balance_loop(&mut self, balance: LoopState) {
-        self.balance = balance;
+        self.last_control.fast = control.fast;
+        self.last_control.cfg = control.cfg;
+        self.configure_filter();
+        self.apply_events(&control.events);
     }
 }
 
@@ -42,16 +44,18 @@ impl FloatOutBoyImuRead {
     pub(in crate::package) fn from_perms_for_test(perms: ImuChannelPerms) -> Self {
         Self {
             core: ImuCore::new(),
-            staging_fast: MainToImuFast::default(),
-            staging_events: MainToImuEventsPayload::default(),
-            telemetry_buf: ImuToMainTelemetry::default(),
             last_control_seq: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             imu_tx: perms.imu_tx,
             recorder_tx: perms.recorder_tx,
+            recorder: super::RecorderSampler::default(),
         }
     }
 
-    pub(in crate::package) fn set_core_for_test(&mut self, core: ImuCore) {
+    pub(in crate::package) fn set_core_for_test(&mut self, mut core: ImuCore) {
+        // Each simulated tick has new seqlocks. Versions from the previous
+        // channels cannot identify their contents, even when both start at zero.
+        core.last_control.fast.cfg_ver = SeqlockVersion::UNINITIALIZED;
+        core.last_control.fast.events_ver = SeqlockVersion::UNINITIALIZED;
         self.core = core;
     }
 
@@ -97,12 +101,11 @@ fn default_imu_control_matches_config_image_defaults() {
     let config = FloatOutBoyConfigImage::default();
     let motor_control = config.motor_control();
     let filter = config.filter();
-    let fast = MainToImuFast::default();
     let cfg = MainToImuConfigPayload::default();
     let balance_filter = BalanceFilter::default();
 
-    assert_eq!(fast.brake_current, motor_control.brake_current());
-    assert_eq!(fast.parking_brake_mode, motor_control.parking_brake_mode());
+    assert_eq!(cfg.brake_current, motor_control.brake_current());
+    assert_eq!(cfg.parking_brake_mode, motor_control.parking_brake_mode());
     assert_eq!(cfg.active_balance_loop_config, config.balance_loop_config());
     assert_eq!(cfg.mahony_kp, filter.mahony_kp());
     assert_eq!(cfg.mahony_kp_roll, filter.mahony_kp_roll());
@@ -159,7 +162,8 @@ fn imu_read_handler_updates_float_out_boy_balance_filter() {
             MotorCurrent::new(Current::ZERO)
         ));
     });
-    state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
+    telemetry
+        .set_imu_orientation(balance_filter_with_pitch(Angle::from_degrees(5.0)).orientation());
     state.refresh_motor_config_runtime_state(telemetry.telemetry(), telemetry.settings());
 
     assert!(run_in_package(&telemetry, &mut state, |package| {
@@ -215,7 +219,7 @@ fn delayed_callback(start: u32, end: u32, ticks: u32) -> (FirmwareTest, FloatOut
             IntegralCurrentGain::new(0.0)
         ));
     });
-    state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::from_degrees(5.0)));
+    firmware.set_imu_orientation(balance_filter_with_pitch(Angle::from_degrees(5.0)).orientation());
     state.refresh_motor_config_runtime_state(firmware.telemetry(), firmware.settings());
     state.initialize_imu_timeout(SystemInstant::from_ticks(0));
 
@@ -290,9 +294,7 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 
 #[test]
 fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
-    use super::{
-        FloatOutBoyImuRead, MainToImuConfigPayload, MainToImuEventsPayload, MainToImuFast,
-    };
+    use super::MainToImuEventsPayload;
     use crate::package::FloatOutBoyShared;
 
     let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
@@ -302,10 +304,9 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
 
     assert!(imu.refresh_control(&shared));
     assert!(!imu.refresh_control(&shared));
-    let baseline = imu.core.last_control;
+    let baseline_core = imu.core.clone();
+    let baseline_fast = baseline_core.last_control.fast;
     let baseline_seq = imu.last_control_seq;
-    let baseline_cfg_ver = baseline.fast.cfg_ver;
-    let baseline_events_ver = baseline.fast.events_ver;
     let next_events_payload = MainToImuEventsPayload {
         balance_reset_epoch: 42,
         ..MainToImuEventsPayload::default()
@@ -314,41 +315,50 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         .main_to_imu_events
         .write_ref_version(&mut tokens.main_seed.tx.events_tx, &next_events_payload);
     let next_cfg_payload = MainToImuConfigPayload {
+        brake_current: MotorCurrent::new(Current::from_amps(34.5)),
+        parking_brake_mode: ParkingBrakeMode::ALWAYS,
+        motor_current_limits: DirectionalCurrentLimits::new(
+            MotorCurrentLimit::new(Current::from_amps(41.0)),
+            MotorCurrentLimit::new(Current::from_amps(42.0)),
+        ),
+        motor_torque_constant:
+            crate::motor_torque::MotorTorqueConstant::try_from_newton_meters_per_amp(0.25).unwrap(),
         mahony_kp: MahonyPitchGain::new(1.75),
         ..MainToImuConfigPayload::default()
     };
 
     // Unpublished events version: fast must not mutate the accepted control.
     let stale_events_fast = MainToImuFast {
-        cfg_ver: baseline_cfg_ver,
+        cfg_ver: baseline_fast.cfg_ver,
         events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-        brake_current: MotorCurrent::new(Current::from_amps(12.25)),
         ..MainToImuFast::default()
     };
     shared
         .main_to_imu
         .write_ref(&mut tokens.main_seed.tx.tx, &stale_events_fast);
     assert!(!imu.refresh_control(&shared));
-    assert_eq!(imu.core.last_control, baseline);
+    assert_eq!(imu.core, baseline_core);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.core.last_control.fast.cfg_ver, baseline_cfg_ver);
-    assert_eq!(imu.core.last_control.fast.events_ver, baseline_events_ver);
 
     // Matching events but an unpublished cfg version remains transactional.
     let stale_cfg_fast = MainToImuFast {
         cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
         events_ver: next_events_ver,
-        brake_current: MotorCurrent::new(Current::from_amps(34.5)),
         ..MainToImuFast::default()
     };
     shared
         .main_to_imu
         .write_ref(&mut tokens.main_seed.tx.tx, &stale_cfg_fast);
     assert!(!imu.refresh_control(&shared));
-    assert_eq!(imu.core.last_control, baseline);
+    assert_eq!(imu.core, baseline_core);
     assert_eq!(imu.last_control_seq, baseline_seq);
-    assert_eq!(imu.core.last_control.fast.cfg_ver, baseline_cfg_ver);
-    assert_eq!(imu.core.last_control.fast.events_ver, baseline_events_ver);
+
+    // A fast-only refresh cannot apply an event left in staging by the failure.
+    shared
+        .main_to_imu
+        .write_ref(&mut tokens.main_seed.tx.tx, &baseline_fast);
+    assert!(imu.refresh_control(&shared));
+    assert_eq!(imu.core, baseline_core);
 
     let next_cfg_ver = shared
         .main_to_imu_cfg
@@ -356,55 +366,124 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let matching_fast = MainToImuFast {
         cfg_ver: next_cfg_ver,
         events_ver: next_events_ver,
-        brake_current: stale_cfg_fast.brake_current,
         ..MainToImuFast::default()
     };
     shared
         .main_to_imu
         .write_ref(&mut tokens.main_seed.tx.tx, &matching_fast);
     assert!(imu.refresh_control(&shared));
-    assert_f32_eq!(
-        imu.core.last_control.fast.brake_current.current().as_amps(),
-        34.5
+    assert_eq!(imu.core.last_control.cfg, next_cfg_payload);
+    assert_eq!(imu.core.last_balance_reset_epoch, 42);
+    assert_eq!(
+        imu.core.balance_filter.configured_gains().0,
+        next_cfg_payload.mahony_kp
     );
-    assert_eq!(imu.core.last_control.events.balance_reset_epoch, 42);
-    assert_f32_eq!(imu.core.last_control.cfg.mahony_kp.value(), 1.75);
     assert_eq!(imu.core.last_control.fast.cfg_ver, next_cfg_ver);
     assert_eq!(imu.core.last_control.fast.events_ver, next_events_ver);
     assert_ne!(imu.last_control_seq, baseline_seq);
+
+    // New gains with an unchanged event version must not repeat the reset.
+    imu.core.move_integral = MotorTorque::from_newton_meters(3.0);
+    let gains_only = MainToImuConfigPayload {
+        mahony_kp: MahonyPitchGain::new(2.0),
+        ..next_cfg_payload
+    };
+    let cfg_ver = shared
+        .main_to_imu_cfg
+        .write_ref_version(&mut tokens.main_seed.tx.cfg_tx, &gains_only);
+    shared.main_to_imu.write_ref(
+        &mut tokens.main_seed.tx.tx,
+        &MainToImuFast {
+            cfg_ver,
+            ..matching_fast
+        },
+    );
+    assert!(imu.refresh_control(&shared));
+    assert_eq!(
+        imu.core.balance_filter.configured_gains().0,
+        gains_only.mahony_kp
+    );
+    assert_eq!(imu.core.move_integral, MotorTorque::from_newton_meters(3.0));
+}
+
+#[test]
+fn event_only_rate_change_preserves_gains_and_integrator() {
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let (shared, imu_perms, _, mut tokens) =
+        crate::package::FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
+    assert!(imu.refresh_control(&shared));
+    imu.core.move_integral = MotorTorque::from_newton_meters(3.0);
+    let gains = imu.core.balance_filter.configured_gains();
+    let mut events = shared.main_to_imu_events.try_read().unwrap();
+    events.imu_rate_epoch = 18;
+    events.configured_imu_rate = SampleRate::from_hertz(250.0);
+    let events_ver = shared
+        .main_to_imu_events
+        .write_ref_version(&mut tokens.main_seed.tx.events_tx, &events);
+    shared.main_to_imu.write_ref(
+        &mut tokens.main_seed.tx.tx,
+        &MainToImuFast {
+            events_ver,
+            ..imu.core.last_control.fast
+        },
+    );
+    assert!(imu.refresh_control(&shared));
+    assert_eq!(imu.core.last_imu_rate_epoch, 18);
+    assert_eq!(
+        imu.core.imu_frequency.frequency(),
+        events.configured_imu_rate
+    );
+    assert_eq!(imu.core.balance_filter.configured_gains(), gains);
+    assert_eq!(imu.core.move_integral, MotorTorque::from_newton_meters(3.0));
 }
 
 #[test]
 fn publish_outputs_skips_rejected_samples() {
-    use super::{FloatOutBoyImuRead, ImuToMainTelemetry};
-    use crate::package::FloatOutBoyShared;
+    use crate::package::{FloatOutBoyShared, state::RecorderStatus};
 
+    let firmware = FirmwareTest::new();
     let state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Flywheel);
     let (shared, imu_perms, _app_perms, _tokens) =
         FloatOutBoyShared::from_state_with_perms_for_test(state);
+    shared
+        .recorder_status
+        .store(RecorderStatus::recording(1, core::num::NonZeroU8::MIN));
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
+    assert!(imu.refresh_control(&shared));
 
-    let rejected = ImuToMainTelemetry {
-        pitch: Angle::from_degrees(88.0),
-        sample_seq: 7,
-        parking_brake_active: true,
-        ..ImuToMainTelemetry::default()
-    };
-    imu.telemetry_buf = rejected;
-    let after_reject = shared.imu_to_main.try_read().unwrap();
-    assert!(after_reject.published().is_none());
-    assert!(!after_reject.parking_brake_active);
+    let clock = firmware.clock();
+    firmware.set_timer_ticks(0);
+    let start = clock.high_res_now();
+    imu.process_sample(
+        &shared,
+        pitch_rate_imu_sample(),
+        true,
+        (Angle::ZERO, Angle::ZERO),
+        start,
+        (clock, firmware.motor()),
+    );
+    let first_version = shared.imu_to_main.version();
+    let first = shared.imu_to_main.try_read().unwrap();
+    assert!(first.published().is_some());
+    assert_eq!(shared.recorder_queue.len(), 1);
 
-    imu.publish_outputs(&shared, SystemInstant::from_ticks(11));
-    let after_accept = shared.imu_to_main.try_read().unwrap();
-    assert_eq!(after_accept.sample_seq, 7);
-    assert_f32_eq!(after_accept.pitch.as_degrees(), 88.0);
-    assert!(after_accept.parking_brake_active);
+    firmware.set_timer_ticks(100_000);
+    imu.process_sample(
+        &shared,
+        pitch_rate_imu_sample(),
+        true,
+        (Angle::from_degrees(88.0), Angle::ZERO),
+        start,
+        (clock, firmware.motor()),
+    );
+    assert_eq!(shared.imu_to_main.version(), first_version);
+    assert_eq!(shared.imu_to_main.try_read(), Some(first));
+    assert_eq!(shared.recorder_queue.len(), 1);
 }
 
 #[test]
 fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
-    use super::ImuToMainTelemetry;
     use crate::package::RideData;
 
     let mut state = FloatOutBoyPackageState::new(RideData::default());
@@ -412,11 +491,10 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     assert_eq!(initial.events.balance_reset_epoch, 0);
 
     // Simulate a reset epoch bump (like engage / startup->ready).
-    state.initialize_balance_filter(crate::balance::BalanceFilter::default().orientation());
     state.refresh_idle_epoch(SystemInstant::from_ticks(10));
     let mut frame = ImuToMainTelemetry {
         balance_current: MotorCurrent::new(Current::from_amps(12.5)),
-        sample_seq: 1,
+        published: true,
         applied_balance_reset_epoch: 0,
         last_sample_ticks: SystemInstant::from_ticks(5),
         ..ImuToMainTelemetry::default()
@@ -450,7 +528,6 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     assert_eq!(new_epoch, 1);
 
     // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
-    frame.sample_seq = 2;
     frame.applied_balance_reset_epoch = 0;
     state.ingest_imu_telemetry(frame.published().unwrap());
     assert_f32_eq!(
@@ -463,7 +540,6 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     );
 
     // Once IMU publishes with the new epoch, its current is accepted again.
-    frame.sample_seq = 3;
     frame.applied_balance_reset_epoch = new_epoch;
     frame.balance_current = MotorCurrent::new(Current::from_amps(2.5));
     state.ingest_imu_telemetry(frame.published().unwrap());
@@ -475,4 +551,40 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
             .as_amps(),
         2.5
     );
+}
+
+#[test]
+fn inactive_ready_move_resets_integral_and_brakes_instead_of_driving() {
+    let firmware = FirmwareTest::new();
+    let mut imu = ImuCore::new();
+    let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    imu.apply_control(&state.main_to_imu_control());
+    imu.move_integral = MotorTorque::from_newton_meters(1.0);
+    imu.run_control_sample_cached(
+        pitch_rate_imu_sample(),
+        Angle::ZERO,
+        Angle::ZERO,
+        firmware.motor(),
+        SystemInstant::from_ticks(0),
+    );
+    assert_eq!(imu.move_integral, MotorTorque::ZERO);
+    assert_eq!(firmware.current_command_count(), 0);
+    assert_eq!(
+        firmware.duty_command_count() + firmware.brake_current_command_count(),
+        1
+    );
+}
+
+#[test]
+fn published_at_tick_zero_is_distinct_from_the_initial_frame() {
+    assert!(ImuToMainTelemetry::default().published().is_none());
+    let firmware = FirmwareTest::new();
+    let frame = ImuCore::new().run_control_sample_cached(
+        pitch_rate_imu_sample(),
+        Angle::ZERO,
+        Angle::ZERO,
+        firmware.motor(),
+        SystemInstant::from_ticks(0),
+    );
+    assert!(frame.published().is_some());
 }

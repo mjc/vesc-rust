@@ -339,54 +339,30 @@ impl FirmwareDataRecorderBuffer {
         self.len() == 0
     }
 
+    fn write_address(&mut self, offset: usize, len: usize) -> Option<*mut u8> {
+        if offset.checked_add(len)? > self.len() {
+            return None;
+        }
+        #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
+        let base = self.address.as_ptr();
+        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
+        let base = match &mut self.storage {
+            HostRecorderBufferStorage::Owned(storage) => storage.as_mut_ptr(),
+            #[cfg(test)]
+            HostRecorderBufferStorage::Raw { address, .. } => address.as_ptr(),
+        };
+        Some(base.wrapping_add(offset))
+    }
+
     /// Copy bytes into the reserved region when the complete range is valid.
     #[must_use]
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> bool {
-        let Some(end) = offset.checked_add(bytes.len()) else {
+        let Some(dest) = self.write_address(offset, bytes.len()) else {
             return false;
         };
-        #[cfg(not(all(not(target_arch = "arm"), any(test, feature = "test-support"))))]
-        {
-            if end > self.len {
-                return false;
-            }
-            // SAFETY: construction establishes exclusive access to `self.len`
-            // bytes, and the checked range is wholly inside that region.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.address.as_ptr().add(offset),
-                    bytes.len(),
-                );
-            }
-            true
-        }
-        #[cfg(all(not(target_arch = "arm"), any(test, feature = "test-support")))]
-        match &mut self.storage {
-            HostRecorderBufferStorage::Owned(storage) => {
-                let Some(dest) = storage.get_mut(offset..end) else {
-                    return false;
-                };
-                dest.copy_from_slice(bytes);
-                true
-            }
-            #[cfg(test)]
-            HostRecorderBufferStorage::Raw { address, len, .. } => {
-                if end > *len {
-                    return false;
-                }
-                // SAFETY: construction establishes exclusive access to `*len`
-                // bytes, and the checked range is wholly inside that region.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        address.as_ptr().add(offset),
-                        bytes.len(),
-                    );
-                }
-                true
-            }
-        }
+        // SAFETY: the range is checked and the handle exclusively owns it.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len()) };
+        true
     }
 
     /// Copy bytes from the reserved region when the complete range is valid.
@@ -449,6 +425,24 @@ impl FixedRecordStorage for FirmwareDataRecorderBuffer {
         Self::write(self, offset, bytes)
     }
 
+    fn write_record<const N: usize>(
+        &mut self,
+        offset: usize,
+        encode: impl FnOnce(&mut [u8; N]),
+    ) -> bool {
+        let Some(dest) = self.write_address(offset, N) else {
+            return false;
+        };
+        // SAFETY: the checked N-byte range is exclusively ours, and a byte
+        // array has alignment one. Initialize it before lending it to encode.
+        let slot = unsafe {
+            dest.write_bytes(0, N);
+            &mut *dest.cast::<[u8; N]>()
+        };
+        encode(slot);
+        true
+    }
+
     fn read(&self, offset: usize, bytes: &mut [u8]) -> bool {
         Self::read(self, offset, bytes)
     }
@@ -460,6 +454,39 @@ mod tests {
 
     use super::*;
     use crate::data_recorder::{DataRecorder, DataRecorderFlags};
+
+    #[test]
+    fn sample_encodes_in_the_reserved_slot_and_zeroes_unwritten_bytes() {
+        static CLAIM: AtomicFlag = AtomicFlag::new(false);
+        let mut storage = [0xaa_u8; 16];
+        let address = storage.as_mut_ptr();
+        let descriptor =
+            FirmwareDataRecorderDescriptor::try_from_words([0xcafe_1111, 0x1000_0000, 16]).unwrap();
+        // SAFETY: the handle exclusively borrows this live array until dropped below.
+        let buffer = unsafe {
+            FirmwareDataRecorderBuffer::from_descriptor_and_address(descriptor, address, &CLAIM)
+        }
+        .unwrap();
+        let mut recorder = DataRecorder::<_, 7>::new(Some(buffer), NonZeroU16::MIN);
+        recorder.start();
+        for tick in 1..=2 {
+            assert!(
+                recorder.sample_with(crate::SystemInstant::from_ticks(tick), |slot| {
+                    assert_eq!(
+                        slot.as_mut_ptr(),
+                        address.wrapping_add(if tick == 1 { 0 } else { 7 })
+                    );
+                    assert_eq!(&slot[4..], &[0, 0, 0]);
+                    slot[4..].fill(17);
+                })
+            );
+        }
+        assert!(recorder.sample_with(crate::SystemInstant::from_ticks(2), |slot| slot[5] = 99));
+        assert_eq!(recorder.records().get(0), Some([0, 0, 0, 2, 17, 17, 17]));
+        assert_eq!(recorder.records().get(1), Some([0, 0, 0, 3, 0, 99, 0]));
+        drop(recorder);
+        assert_eq!(&storage[14..], &[0xaa; 2]);
+    }
 
     #[test]
     fn recorder_buffer_reads_and_writes_only_checked_ranges() {
@@ -483,6 +510,8 @@ mod tests {
         assert!(buffer.read(4, &mut copied));
         assert_eq!(copied, [1, 2, 3, 4]);
         assert!(!buffer.write(31, &[5, 6]));
+        assert!(!buffer.write_record(31, |_: &mut [u8; 2]| panic!("outside buffer")));
+        assert!(!buffer.write_record(usize::MAX, |_: &mut [u8; 2]| panic!("overflow")));
         assert!(!buffer.read(usize::MAX, &mut copied));
         assert_eq!(&storage[4..8], &[1, 2, 3, 4]);
     }

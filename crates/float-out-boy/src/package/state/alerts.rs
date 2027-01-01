@@ -1,6 +1,6 @@
 use super::FloatOutBoyPackageState;
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
-use vesc_protocol::BeWriter;
+use vesc_protocol::{BeWriter, CursorError};
 use vescpkg_rs::{FirmwareFaultWireCode, FirmwareMotorTelemetry, SystemInstant};
 
 pub(super) const IMU_TIMEOUT_ALERT_ID: u8 = 2;
@@ -27,81 +27,78 @@ pub(in crate::package) fn encode_alerts_list<const N: usize>(
         [a, b, c, d, ..] => SystemInstant::from_ticks(u32::from_be_bytes([*a, *b, *c, *d])),
         _ => SystemInstant::from_ticks(0),
     };
-    let mut response = BeWriter::new(buf);
-    if response
-        .write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)
-        .is_err()
-        || response
-            .write_u8(FloatOutBoyAppDataCommand::AlertsList.id())
-            .is_err()
-        || response.write_u32(history.active_alert_mask()).is_err()
-        || response.write_u32(0).is_err()
-    {
-        return response.written();
-    }
-    let fault = history.firmware_fault_code();
-    if response.write_u8(fault.wire_code()).is_err()
-        || !push_fault_name(&mut response, telemetry, fault)
-    {
-        return response.written();
-    }
-    let count_index = response.written();
-    let _ = response.write_u8(0);
-    let mut count = 0_u8;
-    let mut append_record = |record: vescpkg_rs::FirmwareFaultRecord| {
-        const RECORD_WIRE_BOUND: usize = 7 + 1 + FAULT_NAME_MAX_BYTES;
-        if response.remaining() < RECORD_WIRE_BOUND {
-            return false;
-        }
-        if response.write_u32(record.timestamp.as_ticks()).is_err()
-            || response.write_u8(record.id).is_err()
-            || response.write_u8(u8::from(record.active)).is_err()
-            || response.write_u8(record.code.wire_code()).is_err()
-            || !push_fault_name(&mut response, telemetry, record.code)
-        {
-            return false;
-        }
-        count = count.saturating_add(1);
-        true
-    };
-    if since == SystemInstant::from_ticks(0) {
-        // Refloat treats `since == 0` as "all alerts" (`alert.time > 0`). Using
-        // `for_each_record` avoids signed wraparound hiding alerts after 2.485 days.
-        history.for_each_record(|record| {
-            if record.timestamp.as_ticks() == 0 {
-                return true;
+    let mut header = BeWriter::new(buf);
+    let result = write_alert_header(&mut header, history, telemetry);
+    let mut written = header.written();
+    if let Ok(count_index) = result {
+        let mut count = 0_u8;
+        let mut append_record = |record: vescpkg_rs::FirmwareFaultRecord| {
+            const RECORD_WIRE_BOUND: usize = 7 + 1 + FAULT_NAME_MAX_BYTES;
+            let region = buf
+                .get_mut(written..)?
+                .first_chunk_mut::<RECORD_WIRE_BOUND>()?;
+            region[..4].copy_from_slice(&record.timestamp.as_ticks().to_be_bytes());
+            region[4] = record.id;
+            region[5] = u8::from(record.active);
+            region[6] = record.code.wire_code();
+            written = written.wrapping_add(7);
+            if record.code.wire_code() != 0 {
+                let name = fault_name(&telemetry, record.code);
+                region[7] = u8::try_from(name.len()).unwrap_or(u8::MAX);
+                for (dst, src) in region[8..].iter_mut().zip(name) {
+                    *dst = *src;
+                }
+                written = written.wrapping_add(1).wrapping_add(name.len());
             }
-            append_record(record)
+            count = count.saturating_add(1);
+            Some(())
+        };
+        history.for_each_record(|record| {
+            // Zero requests all nonzero ticks, including those past the signed
+            // half-range. A real cursor uses wrapping order and may include tick 0.
+            let selected = if since.as_ticks() == 0 {
+                record.timestamp.as_ticks() != 0
+            } else {
+                record.timestamp.is_after(since)
+            };
+            !selected || append_record(record).is_some()
         });
-    } else {
-        history.for_each_record_since(since, append_record);
-    }
-    let written = response.written();
-    if let Some(slot) = buf.get_mut(count_index) {
-        *slot = count;
+        if let Some(slot) = buf.get_mut(count_index) {
+            *slot = count;
+        }
     }
     written
 }
 
-fn push_fault_name(
+fn write_alert_header<const N: usize>(
     packet: &mut BeWriter<'_>,
+    history: &vescpkg_rs::FirmwareFaultHistory<N>,
     telemetry: FirmwareMotorTelemetry,
-    code: FirmwareFaultWireCode,
-) -> bool {
-    if code.wire_code() == 0 {
-        return true;
+) -> Result<usize, CursorError> {
+    packet.write_u8(FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID)?;
+    packet.write_u8(FloatOutBoyAppDataCommand::AlertsList.id())?;
+    packet.write_u32(history.active_alert_mask())?;
+    packet.write_u32(0)?;
+    let code = history.firmware_fault_code();
+    packet.write_u8(code.wire_code())?;
+    if code.wire_code() != 0 {
+        let name = fault_name(&telemetry, code);
+        packet.write_u8(u8::try_from(name.len()).unwrap_or(u8::MAX))?;
+        packet.write_bytes(name)?;
     }
+    let count_index = packet.written();
+    packet.write_u8(0)?;
+    Ok(count_index)
+}
 
-    let name = bounded_fault_name(
+fn fault_name(telemetry: &FirmwareMotorTelemetry, code: FirmwareFaultWireCode) -> &[u8] {
+    // Keep the description borrowed until it is copied into the output slice.
+    bounded_fault_name(
         telemetry
             .firmware_fault_description_for(code)
             .unwrap_or_default()
             .as_bytes(),
-    );
-    packet
-        .write_u8(u8::try_from(name.len()).unwrap_or(u8::MAX))
-        .is_ok()
-        && packet.write_bytes(name).is_ok()
+    )
 }
 
 fn bounded_fault_name(name: &[u8]) -> &[u8] {

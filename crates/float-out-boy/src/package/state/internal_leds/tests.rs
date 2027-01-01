@@ -8,7 +8,7 @@ use crate::{
         FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
     },
     package::{
-        state::FloatOutBoyPackageState,
+        state::{FloatOutBoyPackageState, LedRuntimeOverrides},
         test_support::{
             default_float_out_boy_config_bytes, sample_all_data_payloads_with_ride_state, strip_of,
         },
@@ -78,7 +78,7 @@ impl FloatOutBoyPackageState {
         let prev_replace = self.main_to_aux_replace_seq;
         let prev_effects = self.main_to_aux_effects_seq;
         let prev_confirm = self.main_to_aux_confirm_seq;
-        let mail = self.prepare_aux_led_state(Some(system_time_ticks));
+        let mail = self.prepare_aux_led_state(system_time_ticks);
         let confirmation = (mail.confirmation_seq != prev_confirm)
             .then(|| SystemInstant::from_ticks(mail.confirmation_ticks));
         let command = if mail.replace_seq != prev_replace {
@@ -192,7 +192,10 @@ fn led_snapshot_skips_current_saturations_without_an_active_strip_or_during_star
     assert!(no_strip.frame.is_none());
 
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
-    state.set_led_runtime_overrides(Some(true), None);
+    state.set_led_runtime_overrides(LedRuntimeOverrides::new(
+        LedRuntimeOverrides::ENABLED,
+        LedRuntimeOverrides::ENABLED,
+    ));
     let owner = active_owner();
     let active_strip = state.take_internal_led_step(&owner, SystemInstant::from_ticks(0));
     assert_f32_eq!(active_strip.frame.unwrap().motor_current_saturation, 0.5);
@@ -235,7 +238,7 @@ fn fully_faded_led_snapshot_skips_frame_and_clock_then_restarts_on_enable() {
         FloatOutBoyMode::Normal,
     ));
     state.replace_serialized_config_for_test(&internal_config(FloatOutBoyLedPin::C9));
-    state.set_led_runtime_overrides(Some(false), None);
+    state.set_led_runtime_overrides(LedRuntimeOverrides::new(LedRuntimeOverrides::ENABLED, 0));
     let hardware = FloatOutBoyHardwareLedsConfig {
         mode: FloatOutBoyLedMode::Internal,
         front: strip_of(FloatOutBoyLedStripOrder::First, 1),
@@ -248,7 +251,10 @@ fn fully_faded_led_snapshot_skips_frame_and_clock_then_restarts_on_enable() {
     assert!(faded.frame.is_none());
     assert!(!faded.needs_clock());
 
-    state.set_led_runtime_overrides(Some(true), None);
+    state.set_led_runtime_overrides(LedRuntimeOverrides::new(
+        LedRuntimeOverrides::ENABLED,
+        LedRuntimeOverrides::ENABLED,
+    ));
     let enabled = state.take_internal_led_step(&owner, SystemInstant::from_ticks(1));
     assert!(enabled.frame.is_some());
     assert!(enabled.needs_clock());
@@ -369,7 +375,14 @@ fn unlocked_led_step_preserves_live_status_and_applies_late_config_and_confirmat
 
     let snapshot = state.take_internal_led_step(&owner, SystemInstant::from_ticks(3_000));
     assert!(state.internal_leds_operational());
-    state.set_led_runtime_overrides(Some(updated_config.on), Some(updated_config.headlights_on));
+    state.set_led_runtime_overrides(LedRuntimeOverrides::new(
+        LedRuntimeOverrides::BOTH,
+        refloat_protocol::LightsStatus {
+            enabled: updated_config.on,
+            headlights_enabled: updated_config.headlights_on,
+        }
+        .encode(),
+    ));
     state.start_internal_led_confirmation(SystemInstant::from_ticks(3_000));
 
     let outcome = owner.run_step(&snapshot, firmware.telemetry(), 0.3);

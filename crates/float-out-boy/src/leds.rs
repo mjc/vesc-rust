@@ -14,11 +14,12 @@ mod strip_frame;
 pub use self::config::{
     FadeUnit, FloatOutBoyLedAnimationMode, FloatOutBoyLedBarConfig, FloatOutBoyLedColor,
     FloatOutBoyLedColorOrder, FloatOutBoyLedMode, FloatOutBoyLedPin, FloatOutBoyLedPinConfig,
-    FloatOutBoyLedRuntimeStatus, FloatOutBoyLedStripConfig, FloatOutBoyLedStripOrder,
-    FloatOutBoyLedTransition, FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate,
-    FloatOutBoyLedsConfig,
+    FloatOutBoyLedStripConfig, FloatOutBoyLedStripOrder, FloatOutBoyLedTransition,
+    FloatOutBoyLedTravelDirection, FloatOutBoyLedUpdate, FloatOutBoyLedsConfig,
 };
-pub(crate) use self::config::{FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig};
+pub(crate) use self::config::{
+    FloatOutBoyLiftedLedsConfig, FloatOutBoyStatusBarConfig, LedRunState,
+};
 pub use self::hardware::FloatOutBoyHardwareLedsConfig;
 pub use self::renderer::FloatOutBoyLedRenderer;
 pub use self::strip_frame::FloatOutBoyLedStripFrame;

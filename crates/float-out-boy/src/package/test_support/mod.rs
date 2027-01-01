@@ -68,15 +68,50 @@ pub(super) fn sample_all_data_payloads_with_ride_state(
     )
 }
 
-pub(crate) fn sample_reply_telemetry() -> FloatOutBoyAllDataLiveValues {
-    FloatOutBoyAllDataLiveValues::new(
+vescpkg_rs::typed_field_groups! {
+    attributes { #[derive(Debug, Default, Clone, Copy, PartialEq)] }
+    /// Independent firmware readings for codec tests.
+    pub struct ReplyTelemetry {
+        foc_id_current: Option<MotorCurrent> => foc_id_current => with_foc_id_current,
+        distance_abs: TripDistance => distance_abs => with_distance_abs,
+        mosfet: MosfetTemperature => mosfet,
+        motor: MotorTemperature => motor,
+        odometer: OdometerMeters => odometer => with_odometer,
+        discharged_charge: AmpHoursDischarged => discharged_charge => with_discharged_charge,
+        charged_charge: AmpHoursCharged => charged_charge => with_charged_charge,
+        discharged_energy: WattHoursDischarged => discharged_energy => with_discharged_energy,
+        charged_energy: WattHoursCharged => charged_energy => with_charged_energy,
+        battery_level: BatteryLevel => battery_level => with_battery_level,
+    }
+}
+
+impl ReplyTelemetry {
+    pub(crate) fn firmware(self, ride: &RideData) -> FirmwareTest {
+        FirmwareTest::new()
+            .with_input_voltage(InputVoltage::new(ride.motor_battery_voltage().voltage()))
+            .with_temperatures(self.mosfet(), self.motor())
+            .with_trip_distance(self.distance_abs())
+            .with_ride_totals(
+                self.odometer(),
+                self.discharged_charge(),
+                self.charged_charge(),
+                self.discharged_energy(),
+                self.charged_energy(),
+                self.battery_level(),
+            )
+            .with_d_axis_current(
+                self.foc_id_current()
+                    .map(|current| DCurrent::new(current.current())),
+            )
+    }
+}
+
+pub(crate) fn sample_reply_telemetry() -> ReplyTelemetry {
+    ReplyTelemetry::new(
         Some(MotorCurrent::new(Current::from_amps(2.0))),
         TripDistance::new(Distance::from_meters(64.0)),
-        FloatOutBoyRealtimeMotorTemperatures::new(
-            MosfetTemperature::new(Temperature::from_degrees_celsius(44.0)),
-            MotorTemperature::new(Temperature::from_degrees_celsius(51.5)),
-        ),
-        None,
+        MosfetTemperature::new(Temperature::from_degrees_celsius(44.0)),
+        MotorTemperature::new(Temperature::from_degrees_celsius(51.5)),
         OdometerMeters::from_meters(123_456),
         AmpHoursDischarged::new(Charge::from_amp_hours(3.2)),
         AmpHoursCharged::new(Charge::from_amp_hours(0.8)),

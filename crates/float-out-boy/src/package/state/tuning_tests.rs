@@ -619,6 +619,29 @@ fn tilt_tune_optional_speed_pushback_threshold_is_cutoff_compatible() {
 }
 
 #[test]
+fn tune_other_republishes_the_imu_brake_settings() {
+    use crate::package::test_support::FloatOutBoyPackageTestExt;
+    use crate::package::threads::main_worker::FloatOutBoyMainWorker;
+    let fw = FirmwareTest::new();
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    let shared = pkg.shared();
+    let prior = shared.main_to_imu_cfg.version();
+    let mut packet = OTHER_TUNE_PACKET.to_vec();
+    packet.push(2 << 2);
+    let _ = pkg.dispatch_app_data(&packet);
+    main.step().unwrap();
+    let fast = shared.main_to_imu.try_read().unwrap();
+    assert_ne!(fast.cfg_ver, prior);
+    let cfg = shared
+        .main_to_imu_cfg
+        .try_read_at_version(fast.cfg_ver)
+        .unwrap();
+    assert_f32_eq!(cfg.brake_current.as_amps(), 12.5);
+    assert_eq!(u8::from(cfg.parking_brake_mode), 2);
+}
+
+#[test]
 fn tune_other_applies_startup_nose_and_input_settings_without_alerting() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();

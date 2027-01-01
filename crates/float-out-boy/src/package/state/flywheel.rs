@@ -16,19 +16,7 @@ impl FloatOutBoyFlywheelOffsets {
         Self(Some((pitch, roll)))
     }
 
-    const fn is_calibrated(self) -> bool {
-        self.0.is_some()
-    }
-
-    pub(in crate::package) fn apply(
-        self,
-        mode: FloatOutBoyMode,
-        pitch: Angle,
-        roll: Angle,
-    ) -> (Angle, Angle) {
-        if mode != FloatOutBoyMode::Flywheel {
-            return (pitch, roll);
-        }
+    pub(in crate::package) fn apply(self, pitch: Angle, roll: Angle) -> (Angle, Angle) {
         let Some((pitch_offset, roll_offset)) = self.0 else {
             return (pitch, roll);
         };
@@ -81,7 +69,12 @@ impl FloatOutBoyFlywheelRuntime {
         footpad_pressed || self.active.is_some_and(|active| active.abort)
     }
 
-    pub(super) fn activate(&mut self, config: FloatOutBoyFlywheelConfig) {
+    pub(super) fn activate(
+        &mut self,
+        config: FloatOutBoyFlywheelConfig,
+        (pitch, roll): (Angle, Angle),
+    ) {
+        self.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
         self.active = Some(ActiveFlywheelSession {
             config,
             abort: false,
@@ -169,8 +162,12 @@ impl FloatOutBoyPackageState {
         else {
             return Some(self.stop_flywheel_command());
         };
-        self.set_ride_mode(FloatOutBoyMode::Flywheel);
-        if !self.flywheel.offsets.is_calibrated() || recalibrate {
+        let offsets = if let Some(saved) = self.flywheel.offsets.0
+            && !recalibrate
+        {
+            self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
+            saved
+        } else {
             let (pitch, roll) = current_attitude.unwrap_or_else(|| {
                 (
                     self.all_data_payloads.pitch(),
@@ -184,14 +181,13 @@ impl FloatOutBoyPackageState {
                 self.reset_flywheel_ride_state();
                 return None;
             }
-            self.flywheel.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
             self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
-        } else {
-            self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
-        }
+            (pitch, roll)
+        };
 
+        self.set_ride_mode(FloatOutBoyMode::Flywheel);
         self.config.apply_flywheel_overrides(config);
-        self.flywheel.activate(config);
+        self.flywheel.activate(config, offsets);
         self.reconfigure_active_config();
         None
     }
@@ -266,14 +262,5 @@ impl FloatOutBoyPackageState {
             config.kp2 = flywheel.config.kp2();
         }
         config
-    }
-
-    pub(super) fn flywheel_attitude(
-        &self,
-        mode: FloatOutBoyMode,
-        pitch: Angle,
-        roll: Angle,
-    ) -> (Angle, Angle) {
-        self.flywheel.offsets.apply(mode, pitch, roll)
     }
 }

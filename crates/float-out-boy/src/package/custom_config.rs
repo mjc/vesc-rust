@@ -3,27 +3,22 @@ use super::state::validate_custom_config_candidate;
 use crate::config::{
     FLOAT_OUT_BOY_CONFIG_LEN, FLOAT_OUT_BOY_CONFIG_XML, FLOAT_OUT_BOY_DEFAULT_CONFIG,
 };
-use vescpkg_rs::{ConfigMailbox, ConfigXml, PackedWords};
+use vescpkg_rs::{ConfigMailbox, ConfigXml};
 
 // Wire offsets pinned by `FloatOutBoyMetadataSchema` (`disabled` = 249, `is_default` = 281).
 const METADATA_DISABLED_OFFSET: usize = 249;
 const METADATA_IS_DEFAULT_OFFSET: usize = 281;
 
-/// Word count for a serialized config image packed as little-endian `u32` words.
-pub(crate) const CONFIG_SEQLOCK_WORDS: usize = 71;
-
-const _: () = assert!(CONFIG_SEQLOCK_WORDS == FLOAT_OUT_BOY_CONFIG_LEN.div_ceil(4));
-
-/// Fill a default active config buffer with default config bytes.
-pub(in crate::package) fn pack_default_config_words(dst: &mut PackedWords<CONFIG_SEQLOCK_WORDS>) {
-    dst.pack_from(&FLOAT_OUT_BOY_DEFAULT_CONFIG);
-}
-
 /// The mailbox can only publish images accepted by the callback validator.
 /// Its zeroed initial payload is never offered as a pending generation.
 pub(super) struct PendingConfigMailbox {
-    inner: ConfigMailbox<PackedWords<CONFIG_SEQLOCK_WORDS>>,
+    inner: ConfigMailbox<[u8; FLOAT_OUT_BOY_CONFIG_LEN]>,
 }
+
+/// Only the mailbox can issue an acknowledgement for a staged generation.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct PendingConfigAck(u32);
 
 /// A stable snapshot whose bytes were validated before publication.
 pub(super) struct ValidatedConfigSnapshot<'a>(&'a [u8; FLOAT_OUT_BOY_CONFIG_LEN]);
@@ -50,38 +45,36 @@ impl PendingConfigMailbox {
     #[cfg(test)]
     pub(super) fn new_for_test() -> Self {
         Self {
-            inner: ConfigMailbox::new(PackedWords::ZERO),
+            inner: ConfigMailbox::new([0; FLOAT_OUT_BOY_CONFIG_LEN]),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn stage_for_test(&self, bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN]) -> u32 {
+    pub(super) fn stage_for_test(
+        &self,
+        bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN],
+    ) -> PendingConfigAck {
         validate_custom_config_candidate(bytes, crate::protocol::FloatOutBoyMode::Normal)
             .expect("test image must validate");
-        ValidatedConfig {
-            image: ValidatedConfigSnapshot(bytes),
-            is_running: false,
-        }
-        .stage(self)
+        PendingConfigAck(
+            ValidatedConfig {
+                image: ValidatedConfigSnapshot(bytes),
+                is_running: false,
+            }
+            .stage(self),
+        )
     }
 
-    pub(super) fn mark_applied(&self, seq: u32) {
+    pub(super) fn mark_applied(&self, PendingConfigAck(seq): PendingConfigAck) {
         self.inner.mark_applied(seq);
     }
 
     pub(super) fn with_unapplied<R>(
         &self,
-        f: impl FnOnce(u32, &ValidatedConfigSnapshot<'_>) -> R,
+        f: impl FnOnce(PendingConfigAck, &ValidatedConfigSnapshot<'_>) -> R,
     ) -> Option<R> {
         self.inner
-            .with_unapplied(|seq, words| {
-                words.with_bytes_le(|bytes| {
-                    // The packed representation always contains the full wire image.
-                    let raw = bytes.first_chunk::<FLOAT_OUT_BOY_CONFIG_LEN>()?;
-                    Some(f(seq, &ValidatedConfigSnapshot(raw)))
-                })
-            })
-            .flatten()
+            .with_unapplied(|seq, raw| f(PendingConfigAck(seq), &ValidatedConfigSnapshot(raw)))
     }
 }
 
@@ -98,7 +91,7 @@ struct ValidatedConfig<'a> {
 }
 
 impl<'a> ValidatedConfig<'a> {
-    // Keep the 480-byte candidate and 284-byte packed image in separate frames.
+    // Keep the 480-byte candidate and 282-byte mailbox image in separate frames.
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn parse(bytes: &'a [u8], flags: super::state::RuntimeFlagsSnapshot) -> Result<Self, ()> {
         let bytes: &[u8; FLOAT_OUT_BOY_CONFIG_LEN] = bytes.try_into().map_err(|_| ())?;
@@ -111,18 +104,12 @@ impl<'a> ValidatedConfig<'a> {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn stage(self, pending: &PendingConfigMailbox) -> u32 {
-        let mut words = PackedWords::from_bytes_le(self.image.0);
-        words.with_bytes_le_mut(|bytes| {
-            if self.is_running
-                && let Some(disabled) = bytes.get_mut(METADATA_DISABLED_OFFSET)
-            {
-                *disabled = 0;
-            }
-            if let Some(is_default) = bytes.get_mut(METADATA_IS_DEFAULT_OFFSET) {
-                *is_default = 0;
-            }
-        });
-        pending.inner.stage_ref(&words)
+        let mut image = *self.image.0;
+        if self.is_running {
+            image[METADATA_DISABLED_OFFSET] = 0;
+        }
+        image[METADATA_IS_DEFAULT_OFFSET] = 0;
+        pending.inner.stage_ref(&image)
     }
 }
 
@@ -152,14 +139,14 @@ impl vescpkg_rs::CustomConfigHandler<FloatOutBoyShared> for FloatOutBoyCustomCon
         if shared
             .pending_config
             .inner
-            .with_unapplied(|_seq, words| words.unpack_into(dst))
+            .with_unapplied(|_seq, image| *dst = *image)
             .is_some()
         {
             return FLOAT_OUT_BOY_CONFIG_LEN;
         }
         if shared
             .active_config
-            .read_with(|words| words.unpack_into(dst))
+            .read_with(|image| *dst = *image)
             .is_some()
         {
             FLOAT_OUT_BOY_CONFIG_LEN

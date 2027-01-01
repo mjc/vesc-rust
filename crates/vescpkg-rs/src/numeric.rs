@@ -92,6 +92,7 @@ enum WindowSchedule {
     #[default]
     Unconfigured,
     Steady,
+    // Only configure constructs this, after bounding the window to 1..=N.
     Pending(u16),
 }
 
@@ -270,21 +271,21 @@ impl<const N: usize> MotorKinematics<N> {
         let divisor = f32::from(self.window);
         self.average += (current - previous) / divisor;
 
-        if let WindowSchedule::Pending(pending_window) = self.window_schedule
-            && self.next.saturating_add(1) == self.window
+        let next = self.next.saturating_add(1);
+        if next == self.window
+            && let WindowSchedule::Pending(new_window) = self.window_schedule
         {
-            let max_window = u16::try_from(N).unwrap_or(u16::MAX);
-            let new_window = pending_window.clamp(1, max_window);
             let old_len = usize::from(self.window);
             let new_len = usize::from(new_window);
             if new_window < self.window {
                 let removed = self
                     .history
-                    .get(new_len..old_len)
+                    .get_mut(new_len..old_len)
                     .unwrap_or_default()
-                    .iter()
-                    .copied()
-                    .fold(RpmPerSecond::ZERO, |sum, sample| sum + sample);
+                    .iter_mut()
+                    .fold(RpmPerSecond::ZERO, |sum, sample| {
+                        sum + core::mem::take(sample)
+                    });
                 let new_divisor = f32::from(new_window);
                 self.average = (self.average - removed / divisor) * (divisor / new_divisor);
             } else if new_window > self.window
@@ -296,19 +297,21 @@ impl<const N: usize> MotorKinematics<N> {
             self.window_schedule = WindowSchedule::Steady;
         }
 
-        let next = self.next.saturating_add(1);
         self.next = if next < self.window { next } else { 0 };
     }
 
     /// Clear acceleration history while retaining speed smoothing state.
     pub fn reset_acceleration(&mut self) {
-        if let WindowSchedule::Pending(pending_window) = self.window_schedule {
-            let max_window = u16::try_from(N).unwrap_or(u16::MAX);
-            self.window = pending_window.clamp(1, max_window);
+        // Shrinking clears retired slots, so only the outgoing window can hold samples.
+        self.history
+            .get_mut(..usize::from(self.window))
+            .unwrap_or_default()
+            .fill(RpmPerSecond::ZERO);
+        if let WindowSchedule::Pending(window) = self.window_schedule {
+            self.window = window;
             self.window_schedule = WindowSchedule::Steady;
         }
         self.average = RpmPerSecond::ZERO;
-        self.history.fill(RpmPerSecond::ZERO);
         self.next = 0;
     }
 
@@ -594,6 +597,78 @@ mod tests {
             )
             .expect("infallible initializer");
         assert_eq!(*tracker, expected);
+    }
+
+    #[test]
+    fn acceleration_reset_only_writes_the_active_history() {
+        let mut tracker = MotorKinematics::<8>::default();
+        let smoothing = Ratio::from_ratio_const(0.5);
+        tracker.configure(smoothing, 2);
+        let sentinel = RpmPerSecond::from_rpm_per_second(42.0);
+        tracker.history.fill(sentinel);
+        tracker.reset_acceleration();
+        assert_eq!(tracker.history[..2], [RpmPerSecond::ZERO; 2]);
+        assert_eq!(tracker.history[2..], [sentinel; 6]);
+
+        tracker.configure(smoothing, 6);
+        for speed in 1_u16..=8 {
+            tracker.record(
+                Rpm::from_revolutions_per_minute(f32::from(speed)),
+                VescSeconds::from_seconds(1.0),
+            );
+        }
+        assert_eq!(tracker.average(), RpmPerSecond::from_rpm_per_second(1.0));
+    }
+
+    #[test]
+    fn shrinking_and_resetting_leaves_no_history_on_reexpansion() {
+        let smoothing = Ratio::from_ratio_const(0.5);
+        for reset_while_pending in [false, true] {
+            let mut tracker = MotorKinematics::<8>::default();
+            tracker.configure(smoothing, 8);
+            let dt = VescSeconds::from_seconds(1.0);
+            for speed in 1_u16..=8 {
+                tracker.record(Rpm::from_revolutions_per_minute(f32::from(speed)), dt);
+            }
+            tracker.configure(smoothing, 2);
+            if !reset_while_pending {
+                for speed in 9_u16..=16 {
+                    tracker.record(Rpm::from_revolutions_per_minute(f32::from(speed)), dt);
+                }
+            }
+            tracker.reset_acceleration();
+            assert_eq!(tracker.window, 2);
+            assert_eq!(tracker.history, [RpmPerSecond::ZERO; 8]);
+            tracker.configure(smoothing, 8);
+            tracker.reset_acceleration();
+            assert_eq!(tracker.window, 8);
+            let speed = tracker.last_erpm;
+            for _ in 0..8 {
+                tracker.record(speed, dt);
+                assert_eq!(tracker.average(), RpmPerSecond::ZERO);
+            }
+        }
+    }
+
+    #[test]
+    fn motor_kinematics_applies_bounded_windows_at_wrap_or_reset() {
+        let mut tracker = MotorKinematics::<4>::default();
+        let smoothing = Ratio::from_ratio_const(0.5);
+        let dt = VescSeconds::from_seconds(1.0);
+        tracker.configure(smoothing, 2);
+        tracker.configure(smoothing, usize::MAX);
+        tracker.record(Rpm::from_revolutions_per_minute(10.0), dt);
+        assert_eq!(tracker.window, 2);
+        tracker.record(Rpm::from_revolutions_per_minute(20.0), dt);
+        // Expansion continues at the first newly added slot.
+        assert_eq!((tracker.window, tracker.next), (4, 2));
+        assert_eq!(tracker.average(), RpmPerSecond::from_rpm_per_second(10.0));
+
+        tracker.configure(smoothing, 0);
+        tracker.reset_acceleration();
+        assert_eq!((tracker.window, tracker.next), (1, 0));
+        tracker.record(Rpm::from_revolutions_per_minute(23.0), dt);
+        assert_eq!(tracker.average(), RpmPerSecond::from_rpm_per_second(3.0));
     }
 
     #[test]

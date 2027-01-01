@@ -47,6 +47,15 @@ pub(in crate::package) fn load_persisted_config(
 }
 
 impl FloatOutBoyPackageState {
+    fn seed_smoothed_erpm(&mut self, erpm: f32) {
+        let motion = &mut self.motor_kinematics.motion;
+        motion.configure(Ratio::from_ratio_const(1.0), 1);
+        motion.record(
+            vescpkg_rs::Rpm::from_revolutions_per_minute(erpm),
+            vescpkg_rs::VescSeconds::ZERO,
+        );
+    }
+
     pub(in crate::package) fn make_parked_for_test(&mut self, now: SystemInstant) {
         self.all_data_payloads = self
             .all_data_payloads
@@ -57,7 +66,7 @@ impl FloatOutBoyPackageState {
                 vescpkg_rs::Voltage::ZERO,
                 crate::protocol::FloatOutBoyFootpadState::None,
             ));
-        self.smoothed_motor_erpm = vescpkg_rs::Rpm::ZERO;
+        self.seed_smoothed_erpm(0.0);
         self.remote_control.set_move_target_for_test(None);
         self.initialize_shared_time_epochs(now);
     }
@@ -120,7 +129,10 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn store_serialized_config(&mut self, config: &[u8]) -> bool {
         let ride = self.all_data_payloads.ride_state();
-        let Some((mut candidate, bms)) = validate_custom_config_candidate(config, ride.mode())
+        let Some((mut candidate, bms)) = config
+            .try_into()
+            .ok()
+            .and_then(|image| validate_custom_config_candidate(image, ride.mode()))
         else {
             return false;
         };
@@ -182,7 +194,6 @@ fn parked_state_for_test(
             vescpkg_rs::Voltage::ZERO,
             crate::protocol::FloatOutBoyFootpadState::None,
         ));
-    state.smoothed_motor_erpm = vescpkg_rs::Rpm::ZERO;
     state.remote_control.set_move_target_for_test(None);
     state.set_disengage_and_brake_ticks_for_test(disengage_ticks, brake_timer_ticks);
     state
@@ -199,7 +210,6 @@ fn validate_custom_config_candidate_checks_mode_and_image_validity() {
 
     assert!(validate_custom_config_candidate(&valid, FloatOutBoyMode::Handtest).is_none());
     assert!(validate_custom_config_candidate(&valid, FloatOutBoyMode::Flywheel).is_none());
-    assert!(validate_custom_config_candidate(&valid[..275], FloatOutBoyMode::Normal).is_none());
 
     let mut bad_signature = valid;
     bad_signature[0] ^= 0xff;
@@ -222,8 +232,8 @@ fn pending_config_rejection_does_not_dirty_the_active_image() {
     let mailbox = crate::package::custom_config::PendingConfigMailbox::new_for_test();
     let seq = mailbox.stage_for_test(&valid);
     mailbox
-        .with_unapplied(|_, image| {
-            state.accept_pending_config(seq, image, SystemInstant::from_ticks(2));
+        .with_unapplied(|ack, image| {
+            state.accept_pending_config(ack, image, SystemInstant::from_ticks(2));
             assert_eq!(state.pending_config_ack, Some(seq));
         })
         .expect("pending image");
@@ -343,7 +353,7 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
                 .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(
                     vescpkg_rs::Rpm::from_revolutions_per_minute(abs_erpm),
                 ));
-        state.smoothed_motor_erpm = vescpkg_rs::Rpm::from_revolutions_per_minute(abs_erpm_smooth);
+        state.seed_smoothed_erpm(abs_erpm_smooth);
         assert!(!state.config_can_persist_now(now, false));
         assert!(!state.can_store_backup_now(now, false));
     }
@@ -356,7 +366,7 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
             .with_electrical_speed(vescpkg_rs::ElectricalSpeed::new(
                 vescpkg_rs::Rpm::from_revolutions_per_minute(100.0),
             ));
-    at_limit.smoothed_motor_erpm = vescpkg_rs::Rpm::from_revolutions_per_minute(100.0);
+    at_limit.seed_smoothed_erpm(100.0);
     assert!(at_limit.config_can_persist_now(now, false));
     assert!(at_limit.can_store_backup_now(now, false));
 
@@ -844,7 +854,10 @@ fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
     seeded.config = FloatOutBoyConfig::from_image(&image);
     seeded.finalize_startup_config();
     firmware.with_effects(|io| seeded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
-    assert!(seeded.pending_lcm.unwrap().external_leds_enabled);
+    assert!(matches!(
+        seeded.pending_lcm,
+        super::lcm::LcmUpdate::Enabled(_)
+    ));
     let bytes = seeded.serialized_config();
     let mut persisted = [0; FLOAT_OUT_BOY_EEPROM_LEN];
     persisted[..bytes.len()].copy_from_slice(&bytes);
@@ -853,7 +866,10 @@ fn startup_publishes_external_led_mode_for_seeded_and_loaded_config() {
         .unwrap();
     let mut loaded = FloatOutBoyPackageState::new(RideData::default());
     firmware.with_effects(|io| loaded.begin_startup_configure(io, SystemInstant::from_ticks(0)));
-    assert!(loaded.pending_lcm.unwrap().external_leds_enabled);
+    assert!(matches!(
+        loaded.pending_lcm,
+        super::lcm::LcmUpdate::Enabled(_)
+    ));
 }
 
 #[test]

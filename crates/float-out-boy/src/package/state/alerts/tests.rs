@@ -1,4 +1,7 @@
-use super::{FAULT_NAME_MAX_BYTES, IMU_TIMEOUT_ALERT_ID, bounded_fault_name};
+use super::{
+    ALERTS_HISTORY_CAPACITY, FAULT_NAME_MAX_BYTES, IMU_TIMEOUT_ALERT_ID, bounded_fault_name,
+    encode_alerts_list,
+};
 use vescpkg_rs::{FIRMWARE_FAULT_ALERT_ID, FirmwareFaultHistory};
 use vescpkg_rs::{FirmwareFault, FirmwareFaultId, SystemInstant};
 
@@ -54,6 +57,72 @@ fn fault_names_drop_refloats_firmware_prefix() {
         bounded_fault_name(b"FAULT_CODE_OVER_VOLTAGE"),
         b"OVER_VOLTAGE",
     );
+}
+
+#[test]
+fn alerts_encoder_preserves_short_header_and_record_boundaries() {
+    use vescpkg_rs::test_support::FirmwareTest;
+
+    let telemetry = FirmwareTest::new().telemetry();
+    let mut history = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
+    let mut buf = [0xAA; 12 + 58];
+
+    for (len, expected) in [0, 1, 2, 2, 2, 2, 6, 6, 6, 6, 10, 11]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            encode_alerts_list(&history, telemetry, &[], &mut buf[..len]),
+            expected
+        );
+    }
+    assert_eq!(encode_alerts_list(&history, telemetry, &[], &mut buf), 12);
+    assert_eq!(buf[11], 0);
+
+    history.record_alert(IMU_TIMEOUT_ALERT_ID, true, SystemInstant::from_ticks(5));
+    assert_eq!(
+        encode_alerts_list(&history, telemetry, &[], &mut buf[..12 + 57]),
+        12
+    );
+    assert_eq!(buf[11], 0);
+    assert_eq!(encode_alerts_list(&history, telemetry, &[], &mut buf), 19);
+    assert_eq!(buf[11], 1);
+    assert_eq!(u32::from_be_bytes(buf[12..16].try_into().unwrap()), 5);
+    assert_eq!(&buf[16..19], &[IMU_TIMEOUT_ALERT_ID, 1, 0]);
+}
+
+#[test]
+fn alerts_encoder_keeps_wrapped_timestamps_after_nonzero_since() {
+    use vescpkg_rs::test_support::FirmwareTest;
+
+    let telemetry = FirmwareTest::new().telemetry();
+    let mut history = FirmwareFaultHistory::<ALERTS_HISTORY_CAPACITY>::default();
+    history.record_alert(
+        IMU_TIMEOUT_ALERT_ID,
+        true,
+        SystemInstant::from_ticks(u32::MAX),
+    );
+    history.record_alert(IMU_TIMEOUT_ALERT_ID, false, SystemInstant::from_ticks(0));
+    history.record_alert(IMU_TIMEOUT_ALERT_ID, true, SystemInstant::from_ticks(1));
+    let mut buf = [0; 12 + 58 * 3];
+
+    let written = encode_alerts_list(&history, telemetry, &(u32::MAX - 1).to_be_bytes(), &mut buf);
+
+    assert_eq!(buf[11], 3);
+    assert_eq!(written, 12 + 7 * 3);
+    assert_eq!(
+        u32::from_be_bytes(buf[12..16].try_into().unwrap()),
+        u32::MAX
+    );
+    assert_eq!(u32::from_be_bytes(buf[19..23].try_into().unwrap()), 0);
+    assert_eq!(u32::from_be_bytes(buf[26..30].try_into().unwrap()), 1);
+
+    // A zero cursor instead requests every record except the zero tick.
+    let written = encode_alerts_list(&history, telemetry, &[0; 4], &mut buf);
+    assert_eq!(written, 12 + 7 * 2);
+    assert_eq!(buf[11], 2);
+    assert_eq!(&buf[12..16], &u32::MAX.to_be_bytes());
+    assert_eq!(&buf[19..23], &1_u32.to_be_bytes());
 }
 
 #[test]
