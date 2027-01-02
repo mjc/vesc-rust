@@ -654,10 +654,8 @@ fn physical_refresh_keeps_remote_command_when_its_tick_is_stale() {
 fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
     let move_target = Speed::from_kilometers_per_hour(5.0);
     let mut move_integral = vescpkg_rs::MotorTorque::ZERO;
-    let current = super::request_ready_current(
-        move_target,
+    let current = super::MoveError::new(move_target, Speed::ZERO).current(
         &mut move_integral,
-        Speed::ZERO,
         VescSeconds::from_seconds(0.1),
         REFLOAT_COMPAT_TORQUE_CONSTANT,
     );
@@ -666,13 +664,12 @@ fn ready_move_pi_uses_elapsed_time_and_clamps_to_ten_newton_metres() {
         "{current:?}"
     );
 
-    let clamped = super::request_ready_current(
-        move_target,
-        &mut move_integral,
-        Speed::from_kilometers_per_hour(-100.0),
-        VescSeconds::from_seconds(1.0),
-        REFLOAT_COMPAT_TORQUE_CONSTANT,
-    );
+    let clamped = super::MoveError::new(move_target, Speed::from_kilometers_per_hour(-100.0))
+        .current(
+            &mut move_integral,
+            VescSeconds::from_seconds(1.0),
+            REFLOAT_COMPAT_TORQUE_CONSTANT,
+        );
     assert!((clamped.current().as_amps() - 10.0 / 0.6075).abs() < 0.0001);
 }
 

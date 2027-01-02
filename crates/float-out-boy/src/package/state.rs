@@ -906,19 +906,35 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn main_to_imu_fast(&self) -> super::imu_callback::MainToImuFast {
-        let setpoints = self.all_data_payloads.setpoints();
-        super::imu_callback::MainToImuFast {
+        use super::imu_callback::{BalanceInput, MainToImuFast, MotorRequest};
+        let ride = &self.all_data_payloads;
+        let state = ride.ride_state();
+        let request = match (state.run_state(), self.imu_timeout) {
+            (FloatOutBoyRunState::Disabled, _) => MotorRequest::Disabled,
+            (_, ImuTimeoutTracker::TimedOut { .. }) => MotorRequest::ResumeBrake(self.idle_brake),
+            (FloatOutBoyRunState::Startup, _) => MotorRequest::IdleBrake,
+            (FloatOutBoyRunState::Ready, _) => match self.remote_control.move_target() {
+                Some(target) => MotorRequest::Remote(remote_control::MoveError::new(
+                    target,
+                    ride.vehicle_speed().speed(),
+                )),
+                None => MotorRequest::IdleBrake,
+            },
+            (FloatOutBoyRunState::Running, _) => MotorRequest::Balance(BalanceInput {
+                setpoint: ride.setpoints().board(),
+                brake_tilt: ride.setpoints().brake_tilt(),
+                electrical_speed: ride.electrical_speed(),
+                motor_current: ride.motor_current(),
+                darkride: state.darkride(),
+                traction_control: self.traction_control,
+            }),
+        };
+        MainToImuFast {
             cfg_ver: self.imu_cfg_ver,
             events_ver: self.imu_events_ver,
-            setpoint_board: setpoints.board(),
-            setpoint_brake_tilt: setpoints.brake_tilt(),
-            electrical_speed: self.all_data_payloads.electrical_speed(),
-            motor_current: self.all_data_payloads.motor_current(),
-            vehicle_speed: self.all_data_payloads.vehicle_speed().speed(),
             smoothed_motor_erpm: self.motor_kinematics.motion.smoothed_abs_erpm(),
-            move_target: self.remote_control.move_target(),
-            ride_state: self.all_data_payloads.ride_state(),
-            traction_control: self.traction_control,
+            mode: state.mode(),
+            request,
         }
     }
 
@@ -1030,8 +1046,7 @@ impl FloatOutBoyPackageState {
             &mut self.all_data_payloads,
             self.imu_events.balance_reset_epoch,
         );
-        self.idle_brake
-            .sync_from_imu(tel.brake_timer_ticks, tel.parking_brake_active);
+        self.idle_brake = tel.idle_brake;
         self.imu_filter_frequency = tel.imu_filter_frequency;
     }
 
@@ -1291,7 +1306,7 @@ impl FloatOutBoyPackageState {
         // startup disengage epoch is actually one minute old.
         let one_minute_ago = now.wrapping_sub(TickDuration::saturating_from_secs(60));
         self.disengage_ticks = one_minute_ago;
-        self.idle_brake.sync_from_imu(one_minute_ago, false);
+        self.idle_brake = super::motor_control::IdleBrakeState::released_at(one_minute_ago);
         self.idle_ticks = now;
         self.bms.initialize_start_epoch(now);
         self.beeper.sync_clock(now);

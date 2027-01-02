@@ -83,7 +83,7 @@ fn emit_current(motor: FirmwareMotorOutput, current: FiniteCurrent) -> bool {
 
 /// Shared idle-brake and parking-brake state machine used by both the IMU loop
 /// and the dead-IMU main-loop timeout fallback.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct IdleBrakeState {
     brake_timer_ticks: SystemInstant,
     parking_brake_active: bool,
@@ -100,23 +100,16 @@ impl IdleBrakeState {
         })
     }
 
-    pub(in crate::package) const fn sync_from_imu(
-        &mut self,
-        brake_timer_ticks: SystemInstant,
-        parking_brake_active: bool,
-    ) {
-        self.brake_timer_ticks = brake_timer_ticks;
-        self.parking_brake_active = parking_brake_active;
+    pub(in crate::package) const fn released_at(brake_timer_ticks: SystemInstant) -> Self {
+        Self {
+            brake_timer_ticks,
+            parking_brake_active: false,
+        }
     }
 
     #[must_use]
     pub(in crate::package) const fn brake_timer_ticks(self) -> SystemInstant {
         self.brake_timer_ticks
-    }
-
-    #[must_use]
-    pub(in crate::package) const fn parking_brake_active(self) -> bool {
-        self.parking_brake_active
     }
 
     fn update_parking_brake(
@@ -187,7 +180,7 @@ pub(in crate::package) enum MotorCommand {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct MotorControl {
     disabled: bool,
-    idle_brake: IdleBrakeState,
+    pub(in crate::package) idle_brake: IdleBrakeState,
     tone: ToneState,
 }
 
@@ -252,18 +245,6 @@ impl ToneState {
 }
 
 impl MotorControl {
-    /// Return the tick timestamp of the last moving sample that refreshed the idle brake timer.
-    #[must_use]
-    pub const fn brake_timer_ticks(&self) -> SystemInstant {
-        self.idle_brake.brake_timer_ticks()
-    }
-
-    /// Return whether the idle parking brake is currently latched active.
-    #[must_use]
-    pub const fn parking_brake_active(&self) -> bool {
-        self.idle_brake.parking_brake_active()
-    }
-
     /// Start or update current-modulated motor tone output.
     pub fn play_tone(
         &mut self,

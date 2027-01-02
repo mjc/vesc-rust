@@ -347,19 +347,9 @@ fn non_finite_requested_current_while_running_never_falls_through_to_idle_brake(
 }
 
 #[test]
-fn idle_brake_state_sync_and_apply_share_parking_brake_policy() {
+fn idle_brake_holds_at_rest_and_refreshes_while_moving() {
     let firmware = FirmwareTest::new();
-    let mut idle_brake = IdleBrakeState::default();
-    assert_eq!(idle_brake.brake_timer_ticks(), SystemInstant::from_ticks(0));
-    assert!(!idle_brake.parking_brake_active());
-
-    idle_brake.sync_from_imu(SystemInstant::from_ticks(5_000), true);
-    assert_eq!(
-        idle_brake.brake_timer_ticks(),
-        SystemInstant::from_ticks(5_000)
-    );
-    assert!(idle_brake.parking_brake_active());
-
+    let mut idle_brake = IdleBrakeState::released_at(SystemInstant::from_ticks(5_000));
     assert!(idle_brake.apply(
         firmware.motor(),
         Rpm::ZERO,

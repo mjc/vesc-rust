@@ -141,22 +141,32 @@ pub(super) struct RemoteControlState {
     motion: RemoteMotion,
 }
 
-pub(in crate::package) fn request_ready_current(
-    target: Speed,
-    move_integral: &mut MotorTorque,
-    vehicle_speed: Speed,
-    elapsed: VescSeconds,
-    torque_constant: MotorTorqueConstant,
-) -> MotorCurrent {
-    let error = target.as_kilometers_per_hour() - vehicle_speed.as_kilometers_per_hour();
-    let integral = (move_integral.as_newton_meters() + error * elapsed.as_seconds()).clamp(
-        -REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
-        REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
-    );
-    *move_integral = MotorTorque::from_newton_meters(integral);
-    torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
-        (1.2 * error + integral).clamp(-10.0, 10.0),
-    ))
+/// Target and measured speed are sampled together on Main. Only the integral
+/// depends on IMU sample time. The PI gains are calibrated in km/h.
+#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
+pub(in crate::package) struct MoveError(f32);
+
+impl MoveError {
+    pub(super) fn new(target: Speed, measured: Speed) -> Self {
+        Self(target.as_kilometers_per_hour() - measured.as_kilometers_per_hour())
+    }
+
+    pub(in crate::package) fn current(
+        self,
+        move_integral: &mut MotorTorque,
+        elapsed: VescSeconds,
+        torque_constant: MotorTorqueConstant,
+    ) -> MotorCurrent {
+        let Self(error) = self;
+        let integral = (move_integral.as_newton_meters() + error * elapsed.as_seconds()).clamp(
+            -REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
+            REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS,
+        );
+        *move_integral = MotorTorque::from_newton_meters(integral);
+        torque_constant.motor_current_from_torque(MotorTorque::from_newton_meters(
+            (1.2 * error + integral).clamp(-10.0, 10.0),
+        ))
+    }
 }
 
 impl FreshPhysicalInput {

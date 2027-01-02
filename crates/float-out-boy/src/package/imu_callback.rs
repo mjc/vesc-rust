@@ -1,10 +1,12 @@
 use super::FloatOutBoyShared;
-use super::motor_control::{DriveSource, MotorCommand, MotorControl, ParkingBrakeMode};
+use super::motor_control::{
+    DriveSource, IdleBrakeState, MotorCommand, MotorControl, ParkingBrakeMode,
+};
 use super::state::frequency_tracker::{
     FrequencyTracker, LatencyTracker, TRACKING_POLICY, balance_filter_accel_smoothing,
     imu_start_frequency,
 };
-use super::state::remote_control::request_ready_current;
+use super::state::remote_control::MoveError;
 use super::state::{
     ControlAttitude, FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampler,
 };
@@ -14,11 +16,11 @@ use crate::config::{
     FloatOutBoyConfig,
 };
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
-use crate::protocol::{FloatOutBoyRideState, FloatOutBoyRunState};
+use crate::protocol::{FloatOutBoyDarkRideState, FloatOutBoyMode};
 use vescpkg_rs::{
     Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
     Frequency, HighResInstant, ImuReadSample, MahonyPitchGain, MahonyRollGain, MotorCurrent,
-    MotorCurrentLimit, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, Speed, SystemInstant,
+    MotorCurrentLimit, NoSlowIo, ProducerPerm, Ratio, Rpm, SampleRate, SeqlockField, SystemInstant,
     VescSeconds, WireByte, WriterPerm,
 };
 
@@ -113,35 +115,48 @@ pub(in crate::package) enum ImuRateUpdate {
 pub(in crate::package) struct MainToImuFast {
     pub(in crate::package) cfg_ver: vescpkg_rs::SeqlockVersion<ImuCfgTag>,
     pub(in crate::package) events_ver: vescpkg_rs::SeqlockVersion<ImuEventsTag>,
-    pub(in crate::package) setpoint_board: Angle,
-    pub(in crate::package) setpoint_brake_tilt: Angle,
-    pub(in crate::package) electrical_speed: ElectricalSpeed,
-    pub(in crate::package) motor_current: MotorCurrent,
-    pub(in crate::package) vehicle_speed: Speed,
     pub(in crate::package) smoothed_motor_erpm: Rpm,
-    pub(in crate::package) move_target: Option<Speed>,
-    pub(in crate::package) ride_state: FloatOutBoyRideState,
-    pub(in crate::package) traction_control: bool,
+    #[seqlock(via = u8, encode = FloatOutBoyMode::id, decode = decode_mode)]
+    pub(in crate::package) mode: FloatOutBoyMode,
+    pub(in crate::package) request: MotorRequest,
+}
+
+fn decode_mode(raw: u8) -> FloatOutBoyMode {
+    FloatOutBoyMode::from_wire_id(raw).unwrap_or_default()
 }
 
 impl MainToImuFast {
     fn default_in_place() -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(MainToImuFast {
-            zeroed {
-                setpoint_board: vescpkg_rs::pin_init::zeroed(),
-                setpoint_brake_tilt: vescpkg_rs::pin_init::zeroed(),
-                motor_current: vescpkg_rs::pin_init::zeroed(),
-                vehicle_speed: vescpkg_rs::pin_init::zeroed(),
-                smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed(),
-                traction_control: vescpkg_rs::pin_init::zeroed(),
-            },
+            zeroed { smoothed_motor_erpm: vescpkg_rs::pin_init::zeroed() },
             cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
             events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            electrical_speed: ElectricalSpeed::default(),
-            move_target: None,
-            ride_state: FloatOutBoyRideState::default(),
+            mode: FloatOutBoyMode::Normal,
+            request: MotorRequest::IdleBrake,
         })
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+#[seqlock(inline)]
+pub(in crate::package) struct BalanceInput {
+    pub(in crate::package) setpoint: Angle,
+    pub(in crate::package) brake_tilt: Angle,
+    pub(in crate::package) electrical_speed: ElectricalSpeed,
+    pub(in crate::package) motor_current: MotorCurrent,
+    pub(in crate::package) darkride: FloatOutBoyDarkRideState,
+    pub(in crate::package) traction_control: bool,
+}
+
+/// Main chooses motor authority. Only the active request's inputs cross the seqlock.
+#[derive(Debug, Clone, Copy, PartialEq, SeqlockField)]
+#[repr(u8)]
+pub(in crate::package) enum MotorRequest {
+    Disabled,
+    IdleBrake,
+    ResumeBrake(IdleBrakeState),
+    Remote(MoveError),
+    Balance(BalanceInput),
 }
 
 /// Slow balance/filter/flywheel configuration payload compared across Main ticks.
@@ -226,8 +241,7 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) imu_filter_frequency: SampleRate,
     pub(in crate::package) latency_excess_ms: f32,
     pub(in crate::package) last_sample_ticks: SystemInstant,
-    pub(in crate::package) brake_timer_ticks: SystemInstant,
-    pub(in crate::package) parking_brake_active: bool,
+    pub(in crate::package) idle_brake: IdleBrakeState,
     pub(in crate::package) published: bool,
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
@@ -295,6 +309,14 @@ impl ImuCore {
             ),
             balance_filter_accel_smoothing: balance_filter_accel_smoothing(default_rate),
         })
+    }
+
+    fn install_control(&mut self, fast: &MainToImuFast) {
+        // Adopt Main's timeout brake once, never on subsequent cached samples.
+        if let MotorRequest::ResumeBrake(brake) = fast.request {
+            self.motor_control.idle_brake = brake;
+        }
+        self.last_control.fast = *fast;
     }
 
     fn configure_filter(&mut self) {
@@ -367,8 +389,7 @@ impl ImuCore {
             imu_filter_frequency: self.imu_frequency.filter_frequency(),
             latency_excess_ms: self.latency_tracker.excess_ms(),
             last_sample_ticks,
-            brake_timer_ticks: self.motor_control.brake_timer_ticks(),
-            parking_brake_active: self.motor_control.parking_brake_active(),
+            idle_brake: self.motor_control.idle_brake,
             published: true,
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
@@ -410,24 +431,22 @@ impl ImuCore {
         self.balance_filter
             .update(sample, self.balance_filter_accel_smoothing, 0.02);
 
-        let ride_state = fast.ride_state;
-        let attitude = cfg.flywheel_offsets.select_control_attitude(
-            ride_state.mode(),
-            imu_pitch,
-            imu_roll,
-            || self.balance_filter.pitch(),
-        );
+        let attitude =
+            cfg.flywheel_offsets
+                .select_control_attitude(fast.mode, imu_pitch, imu_roll, || {
+                    self.balance_filter.pitch()
+                });
 
-        let command = match (ride_state.run_state(), fast.move_target) {
-            (FloatOutBoyRunState::Running, _) => {
+        let command = match fast.request {
+            MotorRequest::Balance(input) => {
                 let angular_rate = sample.angular_rate();
-                let darkride = ride_state.darkride();
+                let darkride = input.darkride;
                 let elapsed = sample.period();
                 let target_current = self.balance.advance_balance_loop_elapsed(
                     &cfg.active_balance_loop_config,
                     &LoopInput {
-                        setpoint: fast.setpoint_board,
-                        brake_tilt_setpoint: fast.setpoint_brake_tilt,
+                        setpoint: input.setpoint,
+                        brake_tilt_setpoint: input.brake_tilt,
                         balance_pitch: attitude.balance_pitch,
                         raw_pitch: attitude.pitch,
                         pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
@@ -435,15 +454,15 @@ impl ImuCore {
                             angular_rate.pitch(),
                             angular_rate.yaw(),
                         )),
-                        motor_erpm: fast.electrical_speed,
-                        motor_current: fast.motor_current,
+                        motor_erpm: input.electrical_speed,
+                        motor_current: input.motor_current,
                         motor_current_limits: cfg.motor_current_limits,
-                        mode: ride_state.mode(),
+                        mode: fast.mode,
                         motor_torque_constant: cfg.motor_torque_constant,
                     },
                     elapsed,
                 );
-                if fast.traction_control {
+                if input.traction_control {
                     self.balance.balance_current = MotorCurrent::ZERO;
                 } else {
                     self.balance
@@ -451,21 +470,19 @@ impl ImuCore {
                 }
                 MotorCommand::Drive(DriveSource::Balance, self.balance.balance_current)
             }
-            (FloatOutBoyRunState::Ready, Some(target)) => MotorCommand::Drive(
+            MotorRequest::Remote(error) => MotorCommand::Drive(
                 DriveSource::Remote,
-                request_ready_current(
-                    target,
+                error.current(
                     &mut self.move_integral,
-                    fast.vehicle_speed,
                     sample.period(),
                     cfg.motor_torque_constant,
                 ),
             ),
-            (FloatOutBoyRunState::Startup, _) | (FloatOutBoyRunState::Ready, None) => {
+            MotorRequest::IdleBrake | MotorRequest::ResumeBrake(_) => {
                 self.move_integral = MotorTorque::ZERO;
                 MotorCommand::IdleBrake(vescpkg_rs::BrakeCurrent::new(cfg.brake_current.current()))
             }
-            (FloatOutBoyRunState::Disabled, _) => {
+            MotorRequest::Disabled => {
                 self.move_integral = MotorTorque::ZERO;
                 MotorCommand::Disabled
             }
@@ -543,7 +560,7 @@ impl FloatOutBoyImuRead {
                             self.apply_control_changes(shared, fast, Some(events))
                         })??;
                 }
-                self.core.last_control.fast = *fast;
+                self.core.install_control(fast);
                 self.last_control_seq = seq;
                 Some(())
             })

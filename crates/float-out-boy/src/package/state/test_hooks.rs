@@ -292,8 +292,7 @@ impl FloatOutBoyPackageState {
             (config.parking_brake_mode(), config.brake_current()),
             requested_current,
         );
-        self.idle_brake
-            .set_brake_timer_ticks(self.test_imu.motor_control.brake_timer_ticks());
+        self.idle_brake = self.test_imu.motor_control.idle_brake;
         applied
     }
 

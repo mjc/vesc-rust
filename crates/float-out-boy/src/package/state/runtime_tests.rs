@@ -364,7 +364,6 @@ fn repeated_imu_frame_cannot_shorten_the_timeout_brake_hold() {
     let frame = ImuToMainTelemetry {
         published: true,
         last_sample_ticks: at(10),
-        brake_timer_ticks: at(10),
         imu_filter_frequency: SampleRate::from_hertz(620.0),
         ..ImuToMainTelemetry::default()
     };
@@ -387,6 +386,53 @@ fn repeated_imu_frame_cannot_shorten_the_timeout_brake_hold() {
         tick(25_001, Rpm::ZERO);
         assert_eq!(firmware.current_command_count(), 1);
         assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+    });
+}
+
+#[test]
+fn first_recovered_imu_sample_continues_the_brake_hold_from_main() {
+    use crate::package::{FloatOutBoyImuRead, test_support::stationary_imu_sample};
+    let firmware = FirmwareTest::new();
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    let at = SystemInstant::from_ticks;
+    state.initialize_imu_timeout(at(0));
+    state
+        .motor_kinematics
+        .motion
+        .configure(Ratio::from_ratio_const(1.0), 1);
+    let (shared, perms, _, mut tokens) =
+        super::FloatOutBoyShared::from_state_with_perms_for_test(state);
+    let mut imu = FloatOutBoyImuRead::from_perms_for_test(perms);
+    shared.with_state_mut(|state| {
+        let mut tick = |now, speed| {
+            state
+                .motor_kinematics
+                .motion
+                .record(speed, VescSeconds::from_seconds(0.002));
+            let _ = state.check_imu_timeout(firmware.motor(), at(now));
+        };
+        tick(15_000, Rpm::from_revolutions_per_minute(5_000.0));
+        tick(15_020, Rpm::ZERO);
+        assert_eq!(state.idle_brake.brake_timer_ticks(), at(15_000));
+        shared.publish_main_to_imu(state, &mut tokens.main_seed.tx);
+    });
+    firmware.set_imu_ready(true);
+    firmware.set_clock_ticks(15_030);
+    vescpkg_rs::ImuReadHandler::read(
+        &mut imu,
+        &shared,
+        stationary_imu_sample(Angle::ZERO),
+        firmware.firmware(),
+        &mut vescpkg_rs::NoSlowIo::new_for_test(),
+    );
+    shared.with_state_mut(|state| {
+        state.refresh_imu_telemetry(&shared, None, at(15_030));
+        assert_eq!(state.idle_brake.brake_timer_ticks(), at(15_000));
+        assert_eq!(firmware.current_command_count(), 0);
+        assert_eq!(
+            firmware.duty_command_count() + firmware.brake_current_command_count(),
+            3
+        );
     });
 }
 

@@ -33,7 +33,7 @@ impl ImuCore {
     }
 
     pub(in crate::package) fn apply_control(&mut self, control: &MainToImuControl) {
-        self.last_control.fast = control.fast;
+        self.install_control(&control.fast);
         self.last_control.cfg = control.cfg;
         self.configure_filter();
         self.apply_events(&control.events);
@@ -309,6 +309,37 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 }
 
 #[test]
+fn only_ready_can_publish_a_remote_move_and_timeout_overrides_it() {
+    use super::MotorRequest;
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    let now = SystemInstant::from_ticks(30_001);
+    state.initialize_shared_time_epochs(SystemInstant::from_ticks(0));
+    state.handle_remote_command(now, 127);
+    assert!(matches!(
+        state.main_to_imu_fast().request,
+        MotorRequest::Remote(_)
+    ));
+
+    state.set_run_state_for_test(FloatOutBoyRunState::Running);
+    assert!(matches!(
+        state.main_to_imu_fast().request,
+        MotorRequest::Balance(_)
+    ));
+    state.set_run_state_for_test(FloatOutBoyRunState::Startup);
+    assert_eq!(state.main_to_imu_fast().request, MotorRequest::IdleBrake);
+
+    state.set_run_state_for_test(FloatOutBoyRunState::Ready);
+    state.initialize_imu_timeout(SystemInstant::from_ticks(0));
+    assert!(state.imu_timeout.check(now));
+    assert!(matches!(
+        state.main_to_imu_fast().request,
+        MotorRequest::ResumeBrake(_)
+    ));
+    state.set_run_state_for_test(FloatOutBoyRunState::Disabled);
+    assert_eq!(state.main_to_imu_fast().request, MotorRequest::Disabled);
+}
+
+#[test]
 fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     use crate::package::FloatOutBoyShared;
 
@@ -361,8 +392,10 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         let rejected = MainToImuFast {
             cfg_ver,
             events_ver,
-            setpoint_board: Angle::from_degrees(3.0),
-            ..defaults.fast
+            request: super::MotorRequest::ResumeBrake(super::IdleBrakeState::released_at(
+                SystemInstant::from_ticks(77),
+            )),
+            ..baseline_fast
         };
         publish(&rejected);
         // Retrying the same publication must also be side-effect free.
@@ -382,7 +415,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let matching_fast = MainToImuFast {
         cfg_ver: next_cfg_ver,
         events_ver: next_events_ver,
-        ..defaults.fast
+        ..baseline_fast
     };
     publish(&matching_fast);
     assert!(imu.refresh_control(&shared));
