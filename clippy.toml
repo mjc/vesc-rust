@@ -1,3 +1,8 @@
+# Firmware targets 32-bit Cortex-M (4-byte pointers). Align host Clippy with
+# the target pointer width so `clippy::trivially_copy_pass_by_ref` does not
+# push 5..=8 byte Copy values to pass by value and bloat ARM codegen.
+trivial-copy-size-limit = 4
+
 # These wrappers implement arithmetic by delegating to primitive `f32`, whose
 # operators do not panic or overflow. Keep integer and unaudited operator types
 # covered by `clippy::arithmetic_side_effects`.
