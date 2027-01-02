@@ -468,13 +468,17 @@ fn prepare_tick(
         state.refresh_running_epochs(system_time_ticks);
     }
 
-    let (imu_pitch, imu_roll, balance_pitch) =
-        state.control_attitude(ride_state.mode(), imu.pitch, imu.roll);
+    let attitude = state.flywheel.offsets().select_control_attitude(
+        ride_state.mode(),
+        imu.pitch,
+        imu.roll,
+        || state.all_data_payloads.balance_pitch,
+    );
     state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (ride_state, darkride_alert) = state.darkride.refresh_state(
         ride_state,
         state.config.faults().darkride_enabled(),
-        imu_roll.abs(),
+        attitude.roll.abs(),
         state.disengage_ticks,
         system_time_ticks,
     );
@@ -484,9 +488,9 @@ fn prepare_tick(
         beep_reason,
         beeper_alert: darkride_alert.or(beeper_alert),
         startup_became_ready,
-        balance_pitch,
-        imu_pitch,
-        imu_roll,
+        balance_pitch: attitude.balance_pitch,
+        imu_pitch: attitude.pitch,
+        imu_roll: attitude.roll,
         motor_erpm: state.all_data_payloads.electrical_speed().rpm(),
         footpad: state.all_data_payloads.footpad().state(),
     }

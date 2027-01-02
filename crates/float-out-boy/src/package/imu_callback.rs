@@ -5,14 +5,16 @@ use super::state::frequency_tracker::{
     imu_start_frequency,
 };
 use super::state::remote_control::request_ready_current;
-use super::state::{FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampler};
+use super::state::{
+    ControlAttitude, FloatOutBoyFlywheelOffsets, MainWriterTag, RecorderProdTag, RecorderSampler,
+};
 use crate::balance::{BalanceFilter, LoopConfig, LoopInput, LoopState};
 use crate::config::{
     DEFAULT_BRAKE_CURRENT, DEFAULT_MAHONY_KP, DEFAULT_MAHONY_KP_ROLL, DEFAULT_PARKING_BRAKE_MODE,
     FloatOutBoyConfig,
 };
 use crate::motor_torque::{MotorTorque, MotorTorqueConstant, REFLOAT_COMPAT_TORQUE_CONSTANT};
-use crate::protocol::{FloatOutBoyMode, FloatOutBoyRideState, FloatOutBoyRunState};
+use crate::protocol::{FloatOutBoyRideState, FloatOutBoyRunState};
 use vescpkg_rs::{
     Angle, DirectionalCurrentLimits, ElectricalSpeed, Firmware, FirmwareClock, FirmwareMotorOutput,
     Frequency, HighResInstant, ImuReadSample, MahonyPitchGain, MahonyRollGain, MotorCurrent,
@@ -352,16 +354,14 @@ impl ImuCore {
     fn telemetry_snapshot(
         &self,
         last_sample_ticks: SystemInstant,
-        balance_pitch: Angle,
-        roll: Angle,
-        pitch: Angle,
+        attitude: ControlAttitude,
     ) -> ImuToMainTelemetry {
         ImuToMainTelemetry {
             balance_current: self.balance.balance_current,
             booster_torque: self.balance.booster_torque,
-            balance_pitch,
-            roll,
-            pitch,
+            balance_pitch: attitude.balance_pitch,
+            roll: attitude.roll,
+            pitch: attitude.pitch,
             imu_elapsed: self.imu_frequency.elapsed(),
             imu_frequency: self.imu_frequency.frequency(),
             imu_filter_frequency: self.imu_frequency.filter_frequency(),
@@ -411,12 +411,12 @@ impl ImuCore {
             .update(sample, self.balance_filter_accel_smoothing, 0.02);
 
         let ride_state = fast.ride_state;
-        let (pitch, roll, balance_pitch) = if ride_state.mode() == FloatOutBoyMode::Flywheel {
-            let (pitch, roll) = cfg.flywheel_offsets.apply(imu_pitch, imu_roll);
-            (pitch, roll, pitch)
-        } else {
-            (imu_pitch, imu_roll, self.balance_filter.pitch())
-        };
+        let attitude = cfg.flywheel_offsets.select_control_attitude(
+            ride_state.mode(),
+            imu_pitch,
+            imu_roll,
+            || self.balance_filter.pitch(),
+        );
 
         let command = match (ride_state.run_state(), fast.move_target) {
             (FloatOutBoyRunState::Running, _) => {
@@ -428,8 +428,8 @@ impl ImuCore {
                     &LoopInput {
                         setpoint: fast.setpoint_board,
                         brake_tilt_setpoint: fast.setpoint_brake_tilt,
-                        balance_pitch,
-                        raw_pitch: pitch,
+                        balance_pitch: attitude.balance_pitch,
+                        raw_pitch: attitude.pitch,
                         pitch_rate: darkride.apply_sign(crate::balance::pitch_rate(
                             imu_roll,
                             angular_rate.pitch(),
@@ -479,7 +479,7 @@ impl ImuCore {
             now,
         );
 
-        self.telemetry_snapshot(now, balance_pitch, roll, pitch)
+        self.telemetry_snapshot(now, attitude)
     }
 }
 
@@ -508,7 +508,12 @@ impl FloatOutBoyImuRead {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    fn refresh_config(&mut self, shared: &FloatOutBoyShared, fast: &MainToImuFast) -> Option<()> {
+    fn apply_control_changes(
+        &mut self,
+        shared: &FloatOutBoyShared,
+        fast: &MainToImuFast,
+        events: Option<&MainToImuEventsPayload>,
+    ) -> Option<()> {
         let control = &mut self.core.last_control;
         if fast.cfg_ver != control.fast.cfg_ver {
             shared
@@ -516,6 +521,9 @@ impl FloatOutBoyImuRead {
                 .try_read_into_at_version(fast.cfg_ver, &mut control.cfg)
                 .then_some(())?;
             self.core.configure_filter();
+        }
+        if let Some(events) = events {
+            self.core.apply_events(events);
         }
         Some(())
     }
@@ -525,18 +533,15 @@ impl FloatOutBoyImuRead {
         shared
             .main_to_imu
             .try_with_update(self.last_control_seq, |seq, fast| {
-                // A failed config read must discard the matching events too.
+                // Resolve changed events before installing a config. Commit the cursor last.
                 if fast.events_ver == self.core.last_control.fast.events_ver {
-                    self.refresh_config(shared, fast)?;
+                    self.apply_control_changes(shared, fast, None)?;
                 } else {
-                    shared.main_to_imu_events.try_with_at_version(
-                        fast.events_ver,
-                        |events| {
-                            self.refresh_config(shared, fast)?;
-                            self.core.apply_events(events);
-                            Some(())
-                        },
-                    )??;
+                    shared
+                        .main_to_imu_events
+                        .try_with_at_version(fast.events_ver, |events| {
+                            self.apply_control_changes(shared, fast, Some(events))
+                        })??;
                 }
                 self.core.last_control.fast = *fast;
                 self.last_control_seq = seq;

@@ -1,7 +1,6 @@
 use super::config_storage::NormalConfigTarget;
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{ConfigWireSlot, FloatOutBoyConfig, config_wire_slot};
-use crate::package::app_data::{InputTune, OtherTune, TiltTune};
 use vescpkg_rs::SystemInstant;
 
 macro_rules! wire_slot {
@@ -449,13 +448,59 @@ fn edit_booster_tune(
     config.set_booster(brake_angles, brake_current, true);
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(in crate::package) enum TuneCommand<'a> {
+#[derive(Debug)]
+pub(in crate::package) struct TiltTune {
+    core: [u8; 5],
+    speed_pushback: Option<u8>,
+}
+
+#[derive(Debug)]
+pub(in crate::package) struct OtherTune {
+    core: [u8; 12],
+    input: Option<InputTune>,
+}
+
+#[derive(Debug)]
+struct InputTune {
+    input: u8,
+    flags: Option<u8>,
+}
+
+/// Discrete edits are owned by the queue. Runtime tunes stay in the mailbox.
+#[derive(Debug)]
+pub(in crate::package) enum TuneEdit {
     Defaults,
-    Runtime(&'a [u8]),
-    Tilt(&'a TiltTune),
-    Other(&'a OtherTune),
+    Tilt(TiltTune),
+    Other(OtherTune),
     Booster([u8; 4]),
+}
+
+impl TuneEdit {
+    pub(in crate::package) fn decode_tilt(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        Some(Self::Tilt(TiltTune {
+            core,
+            speed_pushback: tail.first().copied(),
+        }))
+    }
+
+    pub(in crate::package) fn decode_other(payload: &[u8]) -> Option<Self> {
+        let (&core, tail) = payload.split_first_chunk()?;
+        Some(Self::Other(OtherTune {
+            core,
+            // Input is only present alongside the unused speed byte.
+            input: tail
+                .split_first_chunk::<2>()
+                .map(|(&[input, _], rest)| InputTune {
+                    input,
+                    flags: rest.first().copied(),
+                }),
+        }))
+    }
+
+    pub(in crate::package) fn decode_booster(payload: &[u8]) -> Option<Self> {
+        payload.try_into().ok().map(Self::Booster)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -498,49 +543,28 @@ impl<'a> RuntimeTune<'a> {
 
 impl FloatOutBoyPackageState {
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn apply_tune_config(
+    pub(in crate::package) fn apply_tune_edit(
         &mut self,
-        command: TuneCommand<'_>,
+        edit: &TuneEdit,
         now: SystemInstant,
     ) -> bool {
-        self.with_normal_config(|target| target.apply_tune(command, now))
+        self.with_normal_config(|target| target.apply_tune_edit(edit, now))
             .flatten()
             .is_some()
     }
-}
 
-impl NormalConfigTarget<'_> {
-    fn apply_tune(self, command: TuneCommand<'_>, now: SystemInstant) -> Option<()> {
-        let state = match command {
-            TuneCommand::Tilt(tune) => {
-                let state = self.into_state();
-                edit_tilt_tune(&mut state.config, tune);
-                state.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
-                state.active_config_dirty = true;
-                return Some(());
-            }
-            TuneCommand::Booster(bytes) => {
-                let state = self.into_state();
-                edit_booster_tune(&mut state.config, bytes);
-                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-                state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-                state.active_config_dirty = true;
-                return Some(());
-            }
-            TuneCommand::Other(tune) => {
-                let state = self.into_state();
-                edit_other_tune(&mut state.config, tune);
-                // OtherTune also writes brake current and parking mode.
-                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-                state.active_config_dirty = true;
-                state.beeper.set_enabled(state.config.beeper_enabled());
-                state
-            }
-            TuneCommand::Defaults => self.defaults()?.apply(),
-            TuneCommand::Runtime(payload) => self.runtime(RuntimeTune::new(payload))?.apply(),
-        };
-        state.idle_ticks = now;
-        Some(())
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn apply_runtime_tune(
+        &mut self,
+        payload: &[u8],
+        now: SystemInstant,
+    ) -> bool {
+        self.with_normal_config(|target| {
+            target.runtime(RuntimeTune::new(payload))?.apply(now);
+            Some(())
+        })
+        .flatten()
+        .is_some()
     }
 }
 
@@ -548,6 +572,35 @@ impl NormalConfigTarget<'_> {
 struct PermittedEdit<'s, Edit>(&'s mut FloatOutBoyPackageState, Edit);
 
 impl<'s> NormalConfigTarget<'s> {
+    fn apply_tune_edit(self, edit: &TuneEdit, now: SystemInstant) -> Option<()> {
+        match edit {
+            TuneEdit::Tilt(tune) => {
+                let state = self.into_state();
+                edit_tilt_tune(&mut state.config, tune);
+                state.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
+                state.active_config_dirty = true;
+            }
+            TuneEdit::Booster(bytes) => {
+                let state = self.into_state();
+                edit_booster_tune(&mut state.config, *bytes);
+                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+                state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
+                state.active_config_dirty = true;
+            }
+            TuneEdit::Other(tune) => {
+                let state = self.into_state();
+                edit_other_tune(&mut state.config, tune);
+                // TuneEdit::Other also writes brake current and parking mode.
+                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+                state.active_config_dirty = true;
+                state.beeper.set_enabled(state.config.beeper_enabled());
+                state.idle_ticks = now;
+            }
+            TuneEdit::Defaults => self.defaults()?.apply(now),
+        }
+        Some(())
+    }
+
     fn defaults(self) -> Option<PermittedEdit<'s, ()>> {
         let state = self.into_state();
         (!state.is_running()).then_some(PermittedEdit(state, ()))
@@ -559,25 +612,25 @@ impl<'s> NormalConfigTarget<'s> {
     }
 }
 
-impl<'s> PermittedEdit<'s, ()> {
-    fn apply(self) -> &'s mut FloatOutBoyPackageState {
+impl PermittedEdit<'_, ()> {
+    fn apply(self, now: SystemInstant) {
         let Self(state, ()) = self;
         state.config.reset_tune_defaults_in_place();
         state.reconfigure_active_config();
         state.beeper.set_enabled(state.config.beeper_enabled());
-        state
+        state.idle_ticks = now;
     }
 }
 
-impl<'s> PermittedEdit<'s, RuntimeTune<'_>> {
-    fn apply(self) -> &'s mut FloatOutBoyPackageState {
+impl PermittedEdit<'_, RuntimeTune<'_>> {
+    fn apply(self, now: SystemInstant) {
         let Self(state, tune) = self;
         edit_runtime_tune(&mut state.config, tune);
         if tune.brake.is_some() {
             state.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
         state.reconfigure_active_config();
-        state
+        state.idle_ticks = now;
     }
 }
 

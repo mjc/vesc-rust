@@ -652,6 +652,33 @@ mod tune_mailbox {
     }
 
     #[test]
+    fn queued_booster_and_runtime_tune_apply_in_arrival_order() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+
+        // Both commands write the booster angle, encoded in hundredths of a degree.
+        let booster = || send(&pkg, Cmd::Booster, &[0x42, 0, 0, 0]);
+        let runtime = || send(&pkg, Cmd::RtTune, &[0x46; 12]);
+        let angle = || {
+            pkg.with_state(|s| {
+                let bytes = s.serialized_config();
+                i16::from_be_bytes([bytes[123], bytes[124]])
+            })
+        };
+        booster();
+        runtime();
+        main.step().unwrap();
+        assert_eq!(angle(), 1100);
+        runtime();
+        booster();
+        main.step().unwrap();
+        assert_eq!(angle(), 700);
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
     fn rejected_tune_does_not_replay_after_dismount() {
         use crate::protocol::FloatOutBoyRunState;
         let fw = FirmwareTest::new();

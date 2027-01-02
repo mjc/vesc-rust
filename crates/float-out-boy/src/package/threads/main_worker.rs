@@ -195,16 +195,16 @@ fn run_main_thread_startup(
     let imu_frequency = firmware.settings().imu_sample_rate();
     let frequency_epoch = firmware.clock().now();
     // Publish startup config immediately so the aux thread initializes LEDs.
-    let (imu_filter_frequency, publisher) =
-        shared.main_state.with_mut(&mut seed.main_state, |state| {
-            state.engage_ticks = startup_time;
-            state.last_idle_ticks = startup_time;
-            state.finish_startup_configure();
-            drain_bms_sample_mailbox(shared, state);
-            let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
-            (rate, shared.publish_ready(state, seed.tx, frequency_epoch))
-        })?;
-    shared.update_recorder(state::DataRecorderOperation::Rate(imu_filter_frequency), io);
+    let publisher = shared.main_state.with_mut(&mut seed.main_state, |state| {
+        state.engage_ticks = startup_time;
+        state.last_idle_ticks = startup_time;
+        state.finish_startup_configure();
+        drain_bms_sample_mailbox(shared, state);
+        let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
+        let publisher = shared.publish_ready(state, seed.tx, frequency_epoch);
+        shared.update_recorder(state, None, Some(rate), io);
+        publisher
+    })?;
     shared.signal_startup();
     Some(MainStartupOutcome {
         main_state: seed.main_state,
@@ -313,18 +313,7 @@ impl FloatOutBoyMainWorker {
             let level = state.beeper.take_level().or(outputs.alert_level);
             let beeper = state.beeper_output(self.beeper_pin.is_some(), level);
             self.publisher.publish_tick(shared, state, now);
-            let operation = match outputs.recorder_trigger {
-                Some(state::DataRecorderTrigger::Start) => {
-                    Some(state::DataRecorderOperation::Start { rate })
-                }
-                Some(state::DataRecorderTrigger::Stop) => {
-                    Some(state.data_recorder_stop_operation(rate))
-                }
-                None => rate.map(state::DataRecorderOperation::Rate),
-            };
-            if let Some(operation) = operation {
-                shared.update_recorder(operation, io);
-            }
+            shared.update_recorder(state, outputs.recorder_trigger, rate, io);
             (outputs.audio, beeper)
         });
 

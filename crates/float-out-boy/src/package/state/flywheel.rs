@@ -8,6 +8,13 @@ const FLYWHEEL_COMMAND_MASK: u8 = 0x7f;
 const FLYWHEEL_RECALIBRATE: u8 = 2;
 const FLYWHEEL_RELAX_ROLL: u8 = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::package) struct ControlAttitude {
+    pub(in crate::package) pitch: Angle,
+    pub(in crate::package) roll: Angle,
+    pub(in crate::package) balance_pitch: Angle,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct FloatOutBoyFlywheelOffsets(Option<(Angle, Angle)>);
 
@@ -17,20 +24,44 @@ impl FloatOutBoyFlywheelOffsets {
     }
 
     pub(in crate::package) fn apply(self, pitch: Angle, roll: Angle) -> (Angle, Angle) {
-        let Some((pitch_offset, roll_offset)) = self.0 else {
-            return (pitch, roll);
-        };
+        self.0.map_or((pitch, roll), |(pitch_offset, roll_offset)| {
+            let pitch = pitch_offset - pitch;
+            let roll = roll - roll_offset;
+            let roll = if roll < Angle::from_degrees(-200.0) {
+                roll + Angle::from_degrees(360.0)
+            } else if roll > Angle::from_degrees(200.0) {
+                roll - Angle::from_degrees(360.0)
+            } else {
+                roll
+            };
+            (pitch, roll)
+        })
+    }
 
-        let pitch = pitch_offset - pitch;
-        let roll = roll - roll_offset;
-        let roll = if roll < Angle::from_degrees(-200.0) {
-            roll + Angle::from_degrees(360.0)
-        } else if roll > Angle::from_degrees(200.0) {
-            roll - Angle::from_degrees(360.0)
-        } else {
-            roll
-        };
-        (pitch, roll)
+    /// Flywheel uses calibrated pitch directly, so it can skip evaluating the filter.
+    #[inline]
+    pub(in crate::package) fn select_control_attitude(
+        self,
+        mode: FloatOutBoyMode,
+        pitch: Angle,
+        roll: Angle,
+        balance_pitch: impl FnOnce() -> Angle,
+    ) -> ControlAttitude {
+        match mode {
+            FloatOutBoyMode::Flywheel => {
+                let (pitch, roll) = self.apply(pitch, roll);
+                ControlAttitude {
+                    pitch,
+                    roll,
+                    balance_pitch: pitch,
+                }
+            }
+            FloatOutBoyMode::Normal | FloatOutBoyMode::Handtest => ControlAttitude {
+                pitch,
+                roll,
+                balance_pitch: balance_pitch(),
+            },
+        }
     }
 }
 

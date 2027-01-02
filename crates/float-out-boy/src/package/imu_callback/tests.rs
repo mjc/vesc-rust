@@ -320,6 +320,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let defaults = imu.core.last_control;
     assert!(imu.refresh_control(&shared));
     assert!(!imu.refresh_control(&shared));
+    imu.core.move_integral = MotorTorque::from_newton_meters(3.0);
     let baseline_core = imu.core.clone();
     let baseline_fast = baseline_core.last_control.fast;
     let baseline_seq = imu.last_control_seq;
@@ -342,54 +343,52 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         mahony_kp: MahonyPitchGain::new(1.75),
         ..defaults.cfg
     };
-
-    // Unpublished events version: fast must not mutate the accepted control.
-    let stale_events_fast = MainToImuFast {
-        cfg_ver: baseline_fast.cfg_ver,
-        events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-        ..defaults.fast
-    };
-    shared
-        .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.tx, &stale_events_fast);
-    assert!(!imu.refresh_control(&shared));
-    assert_eq!(imu.core, baseline_core);
-    assert_eq!(imu.last_control_seq, baseline_seq);
-
-    // Matching events but an unpublished cfg version remains transactional.
-    let stale_cfg_fast = MainToImuFast {
-        cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-        events_ver: next_events_ver,
-        ..defaults.fast
-    };
-    shared
-        .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.tx, &stale_cfg_fast);
-    assert!(!imu.refresh_control(&shared));
-    assert_eq!(imu.core, baseline_core);
-    assert_eq!(imu.last_control_seq, baseline_seq);
-
-    // A fast-only refresh cannot apply an event left in staging by the failure.
-    shared
-        .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.tx, &baseline_fast);
-    assert!(imu.refresh_control(&shared));
-    assert_eq!(imu.core, baseline_core);
-
     let next_cfg_ver = shared
         .main_to_imu_cfg
         .write_ref_version(&mut tokens.main_seed.tx.cfg_tx, &next_cfg_payload);
+    let mut publish = |fast: &MainToImuFast| {
+        shared
+            .main_to_imu
+            .write_ref(&mut tokens.main_seed.tx.tx, fast);
+    };
+    let stale_cfg = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+    let stale_events = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+    for (cfg_ver, events_ver) in [
+        (next_cfg_ver, stale_events),
+        (stale_cfg, next_events_ver),
+        (stale_cfg, baseline_fast.events_ver),
+    ] {
+        let rejected = MainToImuFast {
+            cfg_ver,
+            events_ver,
+            setpoint_board: Angle::from_degrees(3.0),
+            ..defaults.fast
+        };
+        publish(&rejected);
+        // Retrying the same publication must also be side-effect free.
+        for _ in 0..2 {
+            assert!(!imu.refresh_control(&shared));
+            assert_eq!(imu.core, baseline_core);
+            assert_eq!(imu.last_control_seq, baseline_seq);
+        }
+    }
+
+    // A fast-only refresh cannot apply an event left in staging by the failure.
+    publish(&baseline_fast);
+    assert!(imu.refresh_control(&shared));
+    assert_eq!(imu.core, baseline_core);
+    assert_ne!(imu.last_control_seq, baseline_seq);
+
     let matching_fast = MainToImuFast {
         cfg_ver: next_cfg_ver,
         events_ver: next_events_ver,
         ..defaults.fast
     };
-    shared
-        .main_to_imu
-        .write_ref(&mut tokens.main_seed.tx.tx, &matching_fast);
+    publish(&matching_fast);
     assert!(imu.refresh_control(&shared));
     assert_eq!(imu.core.last_control.cfg, next_cfg_payload);
     assert_eq!(imu.core.last_balance_reset_epoch, 42);
+    assert_eq!(imu.core.move_integral, MotorTorque::ZERO);
     assert_eq!(
         imu.core.balance_filter.configured_gains().0,
         next_cfg_payload.mahony_kp
@@ -407,13 +406,10 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let cfg_ver = shared
         .main_to_imu_cfg
         .write_ref_version(&mut tokens.main_seed.tx.cfg_tx, &gains_only);
-    shared.main_to_imu.write_ref(
-        &mut tokens.main_seed.tx.tx,
-        &MainToImuFast {
-            cfg_ver,
-            ..matching_fast
-        },
-    );
+    publish(&MainToImuFast {
+        cfg_ver,
+        ..matching_fast
+    });
     assert!(imu.refresh_control(&shared));
     assert_eq!(
         imu.core.balance_filter.configured_gains().0,

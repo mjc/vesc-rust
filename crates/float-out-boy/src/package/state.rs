@@ -66,7 +66,7 @@ mod test_hooks;
 #[cfg(test)]
 mod transition_tests;
 mod tuning;
-pub(in crate::package) use tuning::TuneCommand;
+pub(in crate::package) use tuning::TuneEdit;
 #[cfg(test)]
 mod tuning_tests;
 
@@ -95,11 +95,13 @@ pub(in crate::package) use charging::ChargingStateCommand;
 use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;
 pub(in crate::package) use data_recorder::{
-    DataRecorderOperation, DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag,
-    RecorderProdTag, RecorderSampleFrame, RecorderSampler, RecorderStatus,
+    DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag, RecorderProdTag,
+    RecorderSampleFrame, RecorderSampler, RecorderStatus,
 };
 use flywheel::FloatOutBoyFlywheelRuntime;
-pub(in crate::package) use flywheel::{FloatOutBoyFlywheelOffsets, FloatOutBoyFlywheelRequest};
+pub(in crate::package) use flywheel::{
+    ControlAttitude, FloatOutBoyFlywheelOffsets, FloatOutBoyFlywheelRequest,
+};
 pub(in crate::package) use haptic_feedback::HapticAudioCommand as FloatOutBoyHapticAudioCommand;
 use haptic_feedback::{HapticAudioCommand, HapticFeedbackState};
 pub(in crate::package) use internal_leds::{
@@ -1093,21 +1095,6 @@ impl FloatOutBoyPackageState {
         self.enqueue_tone_command(super::imu_callback::ImuToneCommand::play_click(
             startup.click_current(),
         ));
-    }
-
-    // Flywheel uses the calibrated pitch directly. Other modes use the balance filter pitch.
-    fn control_attitude(
-        &self,
-        mode: FloatOutBoyMode,
-        pitch: Angle,
-        roll: Angle,
-    ) -> (Angle, Angle, Angle) {
-        if mode == FloatOutBoyMode::Flywheel {
-            let (pitch, roll) = self.flywheel.offsets().apply(pitch, roll);
-            (pitch, roll, pitch)
-        } else {
-            (pitch, roll, self.all_data_payloads.balance_pitch)
-        }
     }
 
     pub(in crate::package) fn accept_imu_callback_sample(

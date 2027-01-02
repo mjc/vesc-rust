@@ -3,7 +3,7 @@
 use crate::package::FloatOutBoyShared;
 use crate::package::app_data::MainCommand;
 use crate::package::state::{
-    ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag, RestoreKind, TuneCommand,
+    ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag, RestoreKind,
 };
 use vescpkg_rs::{ConsumerPerm, FirmwareEffects, SystemInstant};
 
@@ -62,7 +62,7 @@ impl<'a> DueTune<'a> {
     fn consume(self, state: &mut FloatOutBoyPackageState, now: SystemInstant) {
         match self {
             Self::Valid(payload) => {
-                state.apply_tune_config(TuneCommand::Runtime(payload), now);
+                state.apply_runtime_tune(payload, now);
             }
             Self::Invalid => {}
         }
@@ -121,17 +121,8 @@ fn drain_main_cmd_queue(
                     state.queue_config_restore(kind);
                 }
             }
-            MainCommand::TuneDefaults => {
-                state.apply_tune_config(TuneCommand::Defaults, now);
-            }
-            MainCommand::TuneTilt(ref tune) => {
-                state.apply_tune_config(TuneCommand::Tilt(tune), now);
-            }
-            MainCommand::TuneOther(ref tune) => {
-                state.apply_tune_config(TuneCommand::Other(tune), now);
-            }
-            MainCommand::Booster(bytes) => {
-                state.apply_tune_config(TuneCommand::Booster(bytes), now);
+            MainCommand::Tune(ref tune) => {
+                state.apply_tune_edit(tune, now);
             }
             MainCommand::ChargingState(reading) => {
                 state.handle_charging_state_command(now, reading);

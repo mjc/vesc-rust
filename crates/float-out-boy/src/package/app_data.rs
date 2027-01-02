@@ -8,7 +8,7 @@ mod replies;
 use super::FloatOutBoyShared;
 use super::state::lcm::{EnabledLcm, LcmUpdate};
 use super::state::{AppDataChannelPerms, LedRuntimeOverrides, lcm};
-use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest};
+use super::state::{ChargingStateCommand, FloatOutBoyFlywheelRequest, TuneEdit};
 use crate::protocol::{FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand};
 use vescpkg_rs::{AppDataReplyError, Firmware, FirmwareEffects, PackedWords};
 
@@ -18,48 +18,6 @@ pub(in crate::package) struct MainCmdProdTag;
 pub(in crate::package) const RT_TUNE_FULL_MAX_LEN: usize = 94;
 // The last two bytes hold payload length and command order in the same snapshot.
 pub(super) type PendingTune = PackedWords<{ (RT_TUNE_FULL_MAX_LEN + 2).div_ceil(4) }>;
-
-#[derive(Debug)]
-pub(super) struct TiltTune {
-    pub(super) core: [u8; 5],
-    pub(super) speed_pushback: Option<u8>,
-}
-
-impl TiltTune {
-    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
-        let (&core, tail) = payload.split_first_chunk()?;
-        Some(Self {
-            core,
-            speed_pushback: tail.first().copied(),
-        })
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct OtherTune {
-    pub(super) core: [u8; 12],
-    pub(super) input: Option<InputTune>,
-}
-
-#[derive(Debug)]
-pub(super) struct InputTune {
-    pub(super) input: u8,
-    pub(super) flags: Option<u8>,
-}
-
-impl OtherTune {
-    pub(super) fn decode(payload: &[u8]) -> Option<Self> {
-        let (&core, tail) = payload.split_first_chunk()?;
-        // The input byte only takes effect when the unused speed byte is present.
-        let input = tail
-            .split_first_chunk::<2>()
-            .map(|(&[input, _], rest)| InputTune {
-                input,
-                flags: rest.first().copied(),
-            });
-        Some(Self { core, input })
-    }
-}
 
 /// Discrete commands stay ordered. Runtime tune packets share one mailbox.
 #[derive(Debug)]
@@ -73,10 +31,7 @@ pub(in crate::package) enum MainCommand {
         enabled: bool,
     },
     Flywheel(FloatOutBoyFlywheelRequest),
-    TuneDefaults,
-    TuneTilt(TiltTune),
-    TuneOther(OtherTune),
-    Booster([u8; 4]),
+    Tune(TuneEdit),
     ChargingState(ChargingStateCommand),
     Remote(i8),
     AlertsClearFatal,
@@ -94,12 +49,7 @@ impl MainCommand {
     pub(super) fn orders_tune(&self) -> bool {
         matches!(
             self,
-            Self::Handtest { .. }
-                | Self::Flywheel(_)
-                | Self::TuneDefaults
-                | Self::Booster(_)
-                | Self::TuneTilt(_)
-                | Self::TuneOther(_)
+            Self::Handtest { .. } | Self::Flywheel(_) | Self::Tune(_)
         )
     }
 }
@@ -358,19 +308,17 @@ where
                         .is_some_and(|request| enqueue(MainCommand::Flywheel(request)))
                 })
         }
-        Command::TuneDefaults => enqueue(MainCommand::TuneDefaults),
+        Command::TuneDefaults => enqueue(MainCommand::Tune(TuneEdit::Defaults)),
         Command::RtTune => {
             app_data.stage_runtime_tune(shared, payload);
             true
         }
-        Command::TuneTilt => TiltTune::decode(payload)
-            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneTilt(tune))),
-        Command::TuneOther => OtherTune::decode(payload)
-            .map_or_else(invalid_length, |tune| enqueue(MainCommand::TuneOther(tune))),
-        Command::Booster => payload.try_into().map_or_else(
-            |_| invalid_length(),
-            |bytes| enqueue(MainCommand::Booster(bytes)),
-        ),
+        Command::TuneTilt => TuneEdit::decode_tilt(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::Tune(tune))),
+        Command::TuneOther => TuneEdit::decode_other(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::Tune(tune))),
+        Command::Booster => TuneEdit::decode_booster(payload)
+            .map_or_else(invalid_length, |tune| enqueue(MainCommand::Tune(tune))),
         Command::ChargingState => ChargingStateCommand::decode(payload)
             .is_some_and(|reading| enqueue(MainCommand::ChargingState(reading))),
         Command::Remote => payload

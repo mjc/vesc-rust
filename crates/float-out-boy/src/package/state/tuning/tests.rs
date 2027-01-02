@@ -1,6 +1,6 @@
 use super::{
     FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET, RuntimeTune,
-    TuneCommand, edit_booster_tune, edit_full_res_runtime_tune,
+    TuneEdit, edit_booster_tune, edit_full_res_runtime_tune,
 };
 use crate::config::FloatOutBoyConfig;
 use vescpkg_rs::{Angle, Current, MotorCurrent};
@@ -119,27 +119,30 @@ fn tune_commands_are_rejected_in_flywheel_and_handtest_modes() {
     use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
     use vescpkg_rs::SystemInstant;
 
-    let tilt = super::TiltTune::decode(&[1, 15, 85, 25, 30]).unwrap();
-    let other =
-        super::OtherTune::decode(&[0xFE, 25, 20, 15, 25, 7, 110, 30, 20, 25, 35, 40]).unwrap();
-    let commands = [
-        TuneCommand::Defaults,
-        TuneCommand::Runtime(&[0x12; 16]),
-        TuneCommand::Tilt(&tilt),
-        TuneCommand::Other(&other),
-        TuneCommand::Booster([1; 4]),
+    let edits = [
+        TuneEdit::Defaults,
+        TuneEdit::decode_tilt(&[1, 15, 85, 25, 30]).unwrap(),
+        TuneEdit::decode_other(&[0xFE, 25, 20, 15, 25, 7, 110, 30, 20, 25, 35, 40]).unwrap(),
+        TuneEdit::Booster([1; 4]),
     ];
 
     for mode in [FloatOutBoyMode::Flywheel, FloatOutBoyMode::Handtest] {
-        for command in commands {
+        for edit in &edits {
             let mut state = board(FloatOutBoyRunState::Ready, mode);
             let before = state.config;
             assert!(
-                !state.apply_tune_config(command, SystemInstant::from_ticks(1)),
-                "command {command:?} must be rejected in mode {mode:?}"
+                !state.apply_tune_edit(edit, SystemInstant::from_ticks(1)),
+                "edit {edit:?} must be rejected in mode {mode:?}"
             );
             assert_eq!(state.config, before);
         }
+        let mut state = board(FloatOutBoyRunState::Ready, mode);
+        let before = state.config;
+        assert!(
+            !state.apply_runtime_tune(&[0x12; 16], SystemInstant::from_ticks(1)),
+            "runtime tune must be rejected in mode {mode:?}"
+        );
+        assert_eq!(state.config, before);
     }
 }
 
@@ -150,8 +153,8 @@ fn booster_tune_command_updates_config_and_side_effects() {
 
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::INITIAL;
-    assert!(state.apply_tune_config(
-        TuneCommand::Booster([0xA3, 0x04, 0x21, 0xF2]),
+    assert!(state.apply_tune_edit(
+        &TuneEdit::Booster([0xA3, 0x04, 0x21, 0xF2]),
         vescpkg_rs::SystemInstant::from_ticks(1),
     ));
     assert_eq!(state.imu_cfg_ver, vescpkg_rs::SeqlockVersion::UNINITIALIZED);
@@ -173,7 +176,7 @@ fn tune_defaults_is_rejected_while_running() {
     )));
     let before = state.config;
 
-    assert!(!state.apply_tune_config(TuneCommand::Defaults, SystemInstant::from_ticks(1)));
+    assert!(!state.apply_tune_edit(&TuneEdit::Defaults, SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 }
 
@@ -188,35 +191,26 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
     let before = state.config;
     let mut coarse = [0_u8; 16];
     coarse[0] = 0x02;
-    assert!(!state.apply_tune_config(TuneCommand::Runtime(&coarse), SystemInstant::from_ticks(1)));
+    assert!(!state.apply_runtime_tune(&coarse, SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 
     // Full-res RtTune with kp == 0.
     let mut words = [100_u16; 34];
     words[0] = 0;
-    assert!(!state.apply_tune_config(
-        TuneCommand::Runtime(&full_res_payload(words)),
-        SystemInstant::from_ticks(1),
-    ));
+    assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 
     // Full-res RtTune with kp2 == 0.
     let mut words = [100_u16; 34];
     words[1] = 0;
-    assert!(!state.apply_tune_config(
-        TuneCommand::Runtime(&full_res_payload(words)),
-        SystemInstant::from_ticks(1),
-    ));
+    assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 
     // Full-res RtTune with valid non-zero kp and kp2 succeeds even with zero coarse prefix.
     let mut words = [100_u16; 34];
     words[0] = 200;
     words[1] = 50;
-    assert!(state.apply_tune_config(
-        TuneCommand::Runtime(&full_res_payload(words)),
-        SystemInstant::from_ticks(1),
-    ));
+    assert!(state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
     assert_f32_eq!(
         state.config.balance().kp().effective_amps_per_degree(),
         20.0

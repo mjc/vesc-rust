@@ -10,7 +10,7 @@ use vescpkg_rs::{
 
 impl FloatOutBoyShared {
     fn configure_data_recorder_sample_rate(&self, rate: SampleRate, token: &mut impl LockToken) {
-        self.update_recorder(super::DataRecorderOperation::Rate(rate), token);
+        self.with_state(|state| self.update_recorder(state, None, Some(rate), token));
     }
 
     fn trigger_data_recorder(
@@ -19,17 +19,7 @@ impl FloatOutBoyShared {
         token: &mut impl LockToken,
     ) {
         self.with_state(|state| {
-            let operation = match trigger {
-                super::DataRecorderTrigger::Start => {
-                    super::DataRecorderOperation::Start { rate: None }
-                }
-                super::DataRecorderTrigger::Stop => super::DataRecorderOperation::Stop {
-                    rate: None,
-                    ride_data: &state.all_data_payloads,
-                    atr_transition_boost: state.ride_modifiers.transition_boost(),
-                },
-            };
-            self.update_recorder(operation, token);
+            self.update_recorder(state, Some(trigger), None, token);
         });
     }
 
@@ -421,10 +411,19 @@ fn unavailable_recorder_fails_closed_across_commands_flags_and_capability() {
     );
 }
 
-#[test]
-fn rejected_requests_do_not_acquire_the_recorder_lock() {
+fn assert_completes(check: impl FnOnce() + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
+        check();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn rejected_requests_do_not_acquire_the_recorder_lock() {
+    assert_completes(|| {
         let shared = new_shared();
         let reject_while_locked = |payload: &[u8]| {
             shared.with_data_recorder_locked_for_test(&mut NoSlowIo::new_for_test(), || {
@@ -441,10 +440,7 @@ fn rejected_requests_do_not_acquire_the_recorder_lock() {
         reject_while_locked(&[9, 0]);
         shared.stop_data_recorder(&mut NoSlowIo::new_for_test());
         reject_while_locked(&[1, 0]);
-        tx.send(()).unwrap();
     });
-    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    worker.join().unwrap();
 }
 
 #[test]
@@ -802,20 +798,58 @@ fn stop_does_not_decimate_queued_samples_again_at_the_new_rate() {
     assert_eq!(shared.recorder_queue.len(), 2);
     shared.with_state(|state| {
         shared.update_recorder(
-            super::DataRecorderOperation::Stop {
-                rate: Some(SampleRate::from_hertz(48.0)),
-                ride_data: &state.all_data_payloads,
-                atr_transition_boost: state.ride_modifiers.transition_boost(),
-            },
+            state,
+            Some(super::DataRecorderTrigger::Stop),
+            Some(SampleRate::from_hertz(48.0)),
             &mut io,
         );
     });
     assert!(shared.recorder_queue.is_empty());
     assert_eq!(shared.recorder_status.load(), super::RecorderStatus::IDLE);
+    assert_eq!(
+        reply(&shared, Command::DataRecord, &[1, 0]),
+        [101, 41, 1, 0b110, 20, 0, 50]
+    );
     let data = reply(&shared, Command::DataRecord, &[2, 2, 0, 0, 0, 0]);
     assert_eq!(data.len(), 72);
     assert_eq!(&data[6..10], &20_u32.to_be_bytes());
     assert_eq!(&data[39..43], &30_u32.to_be_bytes());
+}
+
+#[test]
+fn idle_update_does_not_acquire_the_recorder_lock() {
+    assert_completes(|| {
+        let shared = new_shared();
+        let mut io = NoSlowIo::new_for_test();
+        shared.with_data_recorder_locked_for_test(&mut io, || {
+            shared.with_state(|state| {
+                shared.update_recorder(state, None, None, &mut NoSlowIo::new_for_test());
+            });
+        });
+    });
+}
+
+#[test]
+fn start_with_rate_applies_rate_before_starting() {
+    let shared = new_shared();
+    let mut io = NoSlowIo::new_for_test();
+    shared.configure_data_recorder_sample_rate(SampleRate::from_hertz(48.0), &mut io);
+    shared.with_state(|state| {
+        shared.update_recorder(
+            state,
+            Some(super::DataRecorderTrigger::Start),
+            Some(SampleRate::from_hertz(24.0)),
+            &mut io,
+        );
+    });
+    assert_eq!(
+        shared.recorder_status.load().schedule().map(|s| s.1.get()),
+        Some(10)
+    );
+    assert_eq!(
+        reply(&shared, Command::DataRecord, &[1, 0]),
+        [101, 41, 1, 0b111, 10, 0, 100]
+    );
 }
 
 #[test]

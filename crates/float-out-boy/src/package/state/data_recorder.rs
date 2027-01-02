@@ -195,32 +195,6 @@ pub(in crate::package) enum DataRecorderTrigger {
     Stop,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::package) enum DataRecorderOperation<'a> {
-    Rate(SampleRate),
-    Start {
-        rate: Option<SampleRate>,
-    },
-    Stop {
-        rate: Option<SampleRate>,
-        ride_data: &'a super::RideData,
-        atr_transition_boost: f32,
-    },
-}
-
-impl super::FloatOutBoyPackageState {
-    pub(in crate::package) fn data_recorder_stop_operation(
-        &self,
-        rate: Option<SampleRate>,
-    ) -> DataRecorderOperation<'_> {
-        DataRecorderOperation::Stop {
-            rate,
-            ride_data: &self.all_data_payloads,
-            atr_transition_boost: self.ride_modifiers.transition_boost(),
-        }
-    }
-}
-
 /// Main's contribution is identical for every frame drained together.
 pub(super) struct RecorderBatch {
     flags: u8,
@@ -380,35 +354,34 @@ impl FloatOutBoyShared {
     /// A new rate applies to future captures. Queued frames are already due.
     pub(in crate::package) fn update_recorder(
         &self,
-        operation: DataRecorderOperation<'_>,
+        state: &super::FloatOutBoyPackageState,
+        trigger: Option<DataRecorderTrigger>,
+        rate: Option<SampleRate>,
         token: &mut impl LockToken,
     ) {
-        self.data_recorder.with_lock(token, |domain| {
-            let rate = match operation {
-                DataRecorderOperation::Rate(rate) => Some(rate),
-                DataRecorderOperation::Start { rate }
-                | DataRecorderOperation::Stop { rate, .. } => rate,
-            };
-            if let Some(rate) = rate {
-                let _ = domain
-                    .recorder
-                    .records_mut()
-                    .configure_sample_rate(rate, Some(TARGET_RECORDING_WINDOW));
-            }
-            match operation {
-                DataRecorderOperation::Rate(_) => (),
-                DataRecorderOperation::Start { .. } => domain.recorder.trigger(true),
-                DataRecorderOperation::Stop {
-                    ride_data,
-                    atr_transition_boost,
-                    ..
-                } => {
-                    self.drain_recorder_queue_locked(domain, ride_data, atr_transition_boost);
-                    domain.recorder.trigger(false);
+        if trigger.is_some() || rate.is_some() {
+            self.data_recorder.with_lock(token, |domain| {
+                if let Some(rate) = rate {
+                    let _ = domain
+                        .recorder
+                        .records_mut()
+                        .configure_sample_rate(rate, Some(TARGET_RECORDING_WINDOW));
                 }
-            }
-            self.sync_recorder_domain(domain);
-        });
+                match trigger {
+                    Some(DataRecorderTrigger::Start) => domain.recorder.trigger(true),
+                    Some(DataRecorderTrigger::Stop) => {
+                        self.drain_recorder_queue_locked(
+                            domain,
+                            &state.all_data_payloads,
+                            state.ride_modifiers.transition_boost(),
+                        );
+                        domain.recorder.trigger(false);
+                    }
+                    None => {}
+                }
+                self.sync_recorder_domain(domain);
+            });
+        }
     }
 
     pub(in crate::package) fn data_recorder_flags_lock_free(&self) -> FloatOutBoyDataRecorderFlags {

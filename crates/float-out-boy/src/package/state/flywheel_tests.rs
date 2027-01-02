@@ -1107,3 +1107,47 @@ fn uncalibrated_flywheel_attitude_preserves_raw_angles_until_calibrated() {
         (Angle::from_degrees(15.0), Angle::from_degrees(7.0)),
     );
 }
+
+#[test]
+fn only_flywheel_uses_board_pitch_instead_of_filter_pitch() {
+    let pitch = Angle::from_degrees(75.0);
+    let roll = Angle::from_degrees(15.0);
+    let calibrated = FloatOutBoyFlywheelOffsets::calibrated(
+        Angle::from_degrees(80.0),
+        Angle::from_degrees(12.0),
+    );
+    for mode in [FloatOutBoyMode::Normal, FloatOutBoyMode::Handtest] {
+        let filter = Angle::from_degrees(2.5);
+        let attitude = calibrated.select_control_attitude(mode, pitch, roll, || filter);
+        assert_eq!(
+            attitude,
+            ControlAttitude {
+                pitch,
+                roll,
+                balance_pitch: filter
+            }
+        );
+    }
+
+    for (offsets, expected_pitch, expected_roll) in [
+        (
+            calibrated,
+            Angle::from_degrees(5.0),
+            Angle::from_degrees(3.0),
+        ),
+        (FloatOutBoyFlywheelOffsets::default(), pitch, roll),
+    ] {
+        let attitude =
+            offsets.select_control_attitude(FloatOutBoyMode::Flywheel, pitch, roll, || {
+                panic!("flywheel must skip filter pitch")
+            });
+        assert_eq!(
+            attitude,
+            ControlAttitude {
+                pitch: expected_pitch,
+                roll: expected_roll,
+                balance_pitch: expected_pitch,
+            }
+        );
+    }
+}
