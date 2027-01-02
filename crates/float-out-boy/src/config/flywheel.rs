@@ -9,7 +9,7 @@ use super::{
     FloatOutBoyBalanceConfig as B, FloatOutBoyConfigEditor, FloatOutBoyConfigImage as C,
     FloatOutBoyFaultConfig as F, FloatOutBoyMotorControlConfig as M, FloatOutBoyStartupConfig as S,
 };
-use vescpkg_rs::{Angle, AngleCurrentGain, AngularVelocity, RateCurrentGain, Ratio};
+use vescpkg_rs::Ratio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FloatOutBoyFlywheelConfig {
@@ -29,30 +29,9 @@ fn wire_or(raw: u8, scale: f32, default: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn raw_or(raw: u8, default: u8) -> i16 {
     i16::from(if raw == 0 { default } else { raw })
-}
-
-impl FloatOutBoyFlywheelConfig {
-    pub(crate) fn kp(self) -> AngleCurrentGain {
-        AngleCurrentGain::new(wire_or(self.kp_raw, 0.1, 8.0))
-    }
-
-    pub(crate) fn kp2(self) -> RateCurrentGain {
-        RateCurrentGain::new(wire_or(self.kp2_raw, 0.01, 0.3))
-    }
-
-    pub(crate) fn duty_angle(self) -> Angle {
-        Angle::from_degrees(wire_or(self.duty_angle_raw, 0.1, 2.0))
-    }
-
-    pub(crate) fn duty_threshold(self) -> Ratio {
-        Ratio::from_ratio_const(wire_or(self.duty_threshold_raw, 0.01, 0.1))
-    }
-
-    pub(crate) fn duty_speed(self) -> AngularVelocity {
-        AngularVelocity::from_degrees_per_second(f32::from(self.duty_speed_half_deg_s) * 0.5)
-    }
 }
 
 #[cfg(test)]
@@ -98,21 +77,19 @@ impl FloatOutBoyConfigEditor<'_> {
 
 impl FloatOutBoyConfig {
     pub(crate) fn apply_flywheel_overrides(&mut self, config: FloatOutBoyFlywheelConfig) {
-        let duty_speed_raw = i16::from(config.duty_speed_half_deg_s).saturating_mul(50);
-        let duty_speed = f32::from(duty_speed_raw) / 100.0;
+        let duty_speed = f32::from(config.duty_speed_half_deg_s) * 0.5;
         let float_writes = [
             (F_PITCH_TOLERANCE, 20.0 / 100.0),
             (F_ROLL_TOLERANCE, 2_500.0 / 100.0),
-            (F_KP, f32::from(raw_or(config.kp_raw, 80)) / 10.0),
-            (F_KP2, f32::from(raw_or(config.kp2_raw, 30)) / 100.0),
+            (F_KP, wire_or(config.kp_raw, 0.1, 8.0)),
+            (F_KP2, wire_or(config.kp2_raw, 0.01, 0.3)),
             (
                 F_DUTY_PUSHBACK_ANGLE,
-                f32::from(raw_or(config.duty_angle_raw, 20).saturating_mul(10)) / 100.0,
+                wire_or(config.duty_angle_raw, 0.1, 2.0),
             ),
             (
                 F_DUTY_PUSHBACK_THRESHOLD,
-                f32::from(raw_or(config.duty_threshold_raw.min(100), 10).saturating_mul(10))
-                    / 1_000.0,
+                Ratio::from_ratio_const(wire_or(config.duty_threshold_raw, 0.01, 0.1)).as_ratio(),
             ),
             (F_DUTY_PUSHBACK_SPEED, duty_speed),
             (F_TILTBACK_RETURN_SPEED, duty_speed),
@@ -127,5 +104,72 @@ impl FloatOutBoyConfig {
         }
         self.set_byte(B_DARKRIDE_ENABLED, 0);
         self.set_byte(B_REVERSESTOP_ENABLED, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig, FloatOutBoyConfigImage};
+    use super::FloatOutBoyFlywheelConfig;
+    use vescpkg_rs::Ratio;
+
+    #[test]
+    fn flywheel_overrides_preserve_exact_f32_semantics_and_wire_parity_for_all_bytes() {
+        let mut encoded = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
+        for raw in 0_u8..=u8::MAX {
+            for relaxed_roll in [false, true] {
+                let cfg = FloatOutBoyFlywheelConfig {
+                    kp_raw: raw,
+                    kp2_raw: raw,
+                    duty_angle_raw: raw,
+                    duty_threshold_raw: raw,
+                    duty_speed_half_deg_s: raw,
+                    relaxed_roll,
+                };
+                let mut native = FloatOutBoyConfig::defaults();
+                native.apply_flywheel_overrides(cfg);
+
+                let mut img = FloatOutBoyConfigImage::defaults();
+                img.editor().apply_flywheel_overrides(cfg);
+                native.encode_into_bytes(&mut encoded);
+                assert_eq!(
+                    &encoded,
+                    img.as_bytes(),
+                    "raw={raw}, relaxed={relaxed_roll}"
+                );
+
+                // The old runtime multiplied the packet bytes directly. A
+                // wire round trip can reproduce the bytes but lose a bit.
+                let v = f32::from(raw);
+                let (kp, kp2, angle, threshold) = if raw == 0 {
+                    (8.0, 0.3, 2.0, 0.1)
+                } else {
+                    (v * 0.1, v * 0.01, v * 0.1, v * 0.01)
+                };
+                let expected = [
+                    kp,
+                    kp2,
+                    angle,
+                    Ratio::from_ratio_const(threshold).as_ratio(),
+                    v * 0.5,
+                    v * 0.5,
+                    if relaxed_roll { 90.0 } else { 35.0 },
+                ];
+                let actual = [
+                    native.balance().kp().base_amps_per_degree(),
+                    native.balance().kp2().as_amps_per_degree_per_second(),
+                    native.duty_pushback_angle().as_degrees(),
+                    native.duty_pushback_threshold().as_ratio(),
+                    native.duty_pushback_speed().as_degrees_per_second(),
+                    native.tiltback_return_speed().as_degrees_per_second(),
+                    native.faults().roll_angle().as_degrees(),
+                ];
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "raw={raw}, relaxed={relaxed_roll}"
+                );
+            }
+        }
     }
 }

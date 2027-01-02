@@ -740,6 +740,34 @@ mod tune_mailbox {
     }
 
     #[test]
+    fn a_volatile_edit_after_save_changes_readback_but_not_the_saved_image() {
+        let fw = FirmwareTest::new();
+        let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+        let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+        main.step().unwrap();
+        pkg.with_state_mut(|state| state.make_parked_for_test(SystemInstant::from_ticks(0)));
+        let initial = pkg.get_custom_config(false);
+
+        tune(&pkg, 345);
+        send(&pkg, Cmd::CfgSave, &[]);
+        send(&pkg, Cmd::TuneDefaults, &[]);
+        main.step().unwrap();
+
+        let saved = fw
+            .with_effects(|io| io.eeprom().read_image::<320>())
+            .unwrap();
+        assert_eq!(&saved[4..6], &345_i16.to_be_bytes());
+        let published = pkg.get_custom_config(false);
+        assert_eq!(&published[4..6], &initial[4..6]);
+        assert_eq!(
+            published,
+            pkg.with_state(FloatOutBoyPackageState::serialized_config)
+                .as_slice()
+        );
+        assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+    }
+
+    #[test]
     fn save_waits_for_an_interrupted_tune_publication() {
         let fw = FirmwareTest::new();
         let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
@@ -887,4 +915,84 @@ mod tune_mailbox {
         assert_eq!(gain(&pkg), 364);
         assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
     }
+}
+
+/// Use the registered callbacks and the actual worker order. The command-only
+/// test helper omits the ride decision between command drain and persistence.
+fn check_mode_exit(
+    mode: crate::protocol::FloatOutBoyMode,
+    pitch: Angle,
+    enter: &[u8],
+    exit: &[u8],
+) {
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    fw.set_analog_voltages(0.0, 0.0);
+    fw.set_imu_attitude(Angle::ZERO, pitch, Angle::ZERO);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let mut main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    let mut tick = || {
+        fw.advance_us(2_000);
+        assert!(pkg.dispatch_imu_read(stationary_imu_sample(pitch)));
+        main.step().unwrap();
+    };
+    let ride = || pkg.with_state(|s| s.all_data_payloads().ride_state());
+    for _ in 0..120 {
+        tick();
+    }
+    assert_eq!(ride().run_state(), FloatOutBoyRunState::Ready);
+    let normal = pkg.get_custom_config(false);
+    pkg.dispatch_app_data(enter).unwrap();
+    tick();
+    assert_eq!(ride().mode(), mode);
+    assert_ne!(pkg.get_custom_config(false), normal);
+
+    // Both pads activate on the tick which exits the temporary mode.
+    fw.set_analog_voltages(3.0, 3.0);
+    pkg.dispatch_app_data(exit).unwrap();
+    tick();
+    assert_eq!(ride().mode(), FloatOutBoyMode::Normal);
+    if mode == FloatOutBoyMode::Flywheel {
+        assert_eq!(ride().run_state(), FloatOutBoyRunState::Ready);
+        assert!(pkg.with_state(|s| s.all_data_payloads().balance_pitch().as_degrees()) > 70.0);
+        tick();
+        assert_eq!(ride().run_state(), FloatOutBoyRunState::Ready);
+    }
+    assert_eq!(pkg.get_custom_config(false), normal);
+    assert_eq!(
+        pkg.with_state(FloatOutBoyPackageState::pending_restores),
+        (None, false)
+    );
+    assert_eq!(
+        pkg.with_state(FloatOutBoyPackageState::serialized_config)
+            .as_slice(),
+        normal
+    );
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+#[test]
+fn handtest_exit_restores_normal_settings_before_engagement() {
+    use crate::protocol::{FloatOutBoyAppDataCommand, FloatOutBoyMode};
+    let cmd = FloatOutBoyAppDataCommand::Handtest.id();
+    check_mode_exit(
+        FloatOutBoyMode::Handtest,
+        Angle::ZERO,
+        &[101, cmd, 1],
+        &[101, cmd, 0],
+    );
+}
+
+#[test]
+fn flywheel_exit_restores_normal_settings_before_engagement() {
+    use crate::protocol::{FloatOutBoyAppDataCommand, FloatOutBoyMode};
+    let cmd = FloatOutBoyAppDataCommand::Flywheel.id();
+    check_mode_exit(
+        FloatOutBoyMode::Flywheel,
+        Angle::from_degrees(80.0),
+        &[101, cmd, 0x81, 90, 50, 30, 20, 1],
+        &[101, cmd, 0x80, 0, 0, 0, 0, 0],
+    );
 }

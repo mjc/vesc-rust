@@ -1,4 +1,4 @@
-use super::{FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
+use super::{ConfigPublication, FloatOutBoyBeeperAlert, FloatOutBoyPackageState};
 use crate::config::{FLOAT_OUT_BOY_CONFIG_LEN, FloatOutBoyConfig};
 use crate::package::custom_config::{PendingConfigAck, ValidatedConfigSnapshot};
 use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
@@ -23,16 +23,10 @@ impl ParkedConfigProof {
     }
 }
 
-/// Deferred EEPROM restore request drained exclusively by `FloatOutBoyMainWorker`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum RestoreKind {
-    Settings,
-    Handtest,
-    Flywheel,
-}
-
+/// Deferred ordinary EEPROM restore is stored as a boolean flag; special-mode
+/// exits (`Handtest` / `Flywheel`) restore synchronously before exposing `Normal`.
 enum EligibleRestore {
-    Load(RestoreKind),
+    Settings,
     Lock {
         disabled: bool,
         proof: ParkedConfigProof,
@@ -76,7 +70,7 @@ impl ParkedSave<'_> {
 pub(super) struct ParkedConfigPersistence {
     save: [u8; FLOAT_OUT_BOY_CONFIG_LEN],
     state: SaveState,
-    restore: Option<RestoreKind>,
+    restore_settings: bool,
     lock: Option<bool>,
 }
 
@@ -87,7 +81,7 @@ impl ParkedConfigPersistence {
                 save: vescpkg_rs::pin_init::zeroed(),
             },
             state: SaveState::Empty,
-            restore: None,
+            restore_settings: false,
             lock: None,
         })
     }
@@ -98,9 +92,8 @@ impl ParkedConfigPersistence {
         }
     }
 
-    fn request_save(&mut self, config: &FloatOutBoyConfig) {
-        config.encode_into_bytes(&mut self.save);
-        self.state = SaveState::Ready;
+    pub(super) fn saved_image(&self) -> &[u8; FLOAT_OUT_BOY_CONFIG_LEN] {
+        &self.save
     }
 
     /// Borrow this image for one synchronous write, consuming the parking proof.
@@ -253,14 +246,9 @@ impl<'s> NormalConfigTarget<'s> {
     ) {
         let state = self.0;
         let ride = state.all_data_payloads.ride_state();
-        let was_dirty = state.active_config_dirty;
         sanitize_custom_config_candidate(candidate, ride.run_state());
-        let changed = *candidate != state.config;
         state.apply_settings(candidate, bms);
-        if !changed {
-            state.active_config_dirty = was_dirty;
-        }
-        state.idle_ticks = now;
+        state.idle_reminder.reset(now);
         state.request_active_config_persistence();
         state.alert_after_configure();
     }
@@ -380,11 +368,18 @@ impl FloatOutBoyPackageState {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     pub(in crate::package) fn request_active_config_persistence(&mut self) {
-        self.parked_persistence.request_save(&self.config);
+        if self.active_config_publish != ConfigPublication::FromSave {
+            self.config
+                .encode_into_bytes(&mut self.parked_persistence.save);
+        }
+        if self.active_config_publish == ConfigPublication::Encode {
+            self.active_config_publish = ConfigPublication::FromSave;
+        }
+        self.parked_persistence.state = SaveState::Ready;
     }
 
-    pub(in crate::package) fn queue_config_restore(&mut self, kind: RestoreKind) {
-        self.parked_persistence.restore = Some(kind);
+    pub(in crate::package) fn queue_config_restore(&mut self) {
+        self.parked_persistence.restore_settings = true;
     }
 
     pub(in crate::package) fn queue_config_lock(&mut self, disabled: bool) {
@@ -392,10 +387,10 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg(test)]
-    pub(in crate::package) fn pending_restores(&self) -> (Option<bool>, Option<RestoreKind>) {
+    pub(in crate::package) fn pending_restores(&self) -> (Option<bool>, bool) {
         (
             self.parked_persistence.lock,
-            self.parked_persistence.restore,
+            self.parked_persistence.restore_settings,
         )
     }
 
@@ -495,17 +490,19 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> Option<EligibleRestore> {
-        // A blocked lock retains priority over any pending load.
+        // A blocked lock retains priority over any pending settings restore.
         if let Some(disabled) = self.parked_persistence.lock {
             let proof = self.prove_parked_for_config(now, should_terminate)?;
             self.parked_persistence.lock = None;
             Some(EligibleRestore::Lock { disabled, proof })
+        } else if self.parked_persistence.restore_settings
+            && !self.is_running()
+            && self.all_data_payloads.ride_state().mode() == FloatOutBoyMode::Normal
+        {
+            self.parked_persistence.restore_settings = false;
+            Some(EligibleRestore::Settings)
         } else {
-            let running = self.is_running();
-            self.parked_persistence
-                .restore
-                .take_if(|kind| *kind == RestoreKind::Handtest || !running)
-                .map(EligibleRestore::Load)
+            None
         }
     }
 
@@ -519,32 +516,37 @@ impl FloatOutBoyPackageState {
         let mut config = FloatOutBoyConfig::ZEROED;
         let outcome = load_persisted_config_into(io, &mut config);
         // `Settings` and `Lock` must never clobber live config or EEPROM with
-        // defaults on read failure or blank/invalid EEPROM. `Handtest` and
-        // `Flywheel` exit must still restore defaults on a virgin/unwritten
-        // board so temporary safety/flywheel overrides never remain stuck in
-        // `Normal` mode.
+        // defaults on read failure or blank/invalid EEPROM.
+        if outcome != FloatOutBoyConfigLoadOutcome::Persisted {
+            return None;
+        }
         match kind {
-            EligibleRestore::Lock { .. } | EligibleRestore::Load(RestoreKind::Settings)
-                if outcome != FloatOutBoyConfigLoadOutcome::Persisted =>
-            {
-                return None;
-            }
             EligibleRestore::Lock { disabled, proof } => {
                 config.set_disabled(disabled);
                 self.begin_restore_persisted_config(&config, outcome, now);
                 return Some(proof);
             }
-            EligibleRestore::Load(RestoreKind::Settings | RestoreKind::Flywheel) => {
+            EligibleRestore::Settings => {
                 self.begin_restore_persisted_config(&config, outcome, now);
-            }
-            EligibleRestore::Load(RestoreKind::Handtest) => {
-                self.checked_handtest_restore_target()?
-                    .commit(&config, outcome, now);
             }
         }
         migrate_legacy_firmware_imu_settings(io);
         self.alert_after_configure();
         None
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(super) fn restore_special_mode_exit(&mut self, io: &FirmwareEffects, now: SystemInstant) {
+        let mut config = FloatOutBoyConfig::ZEROED;
+        let outcome = load_persisted_config_into(io, &mut config);
+        // Special-mode exits (`Handtest` and `Flywheel`) must still restore
+        // defaults on a virgin/unwritten or unreadable board so temporary
+        // overrides never remain active in `Normal` mode.
+        self.begin_restore_persisted_config(&config, outcome, now);
+        // Startup handles legacy firmware migration. Exiting a temporary
+        // mode only reads EEPROM, even when stopping a running flywheel.
+        self.set_ride_mode(FloatOutBoyMode::Normal);
+        self.alert_after_configure();
     }
 
     pub(in crate::package) fn execute_pending_config_restore(
@@ -558,8 +560,7 @@ impl FloatOutBoyPackageState {
             .and_then(|kind| self.load_and_apply_config_restore(io, kind, now));
         proof.map_or(ConfigPersistenceOutcome::Idle, |proof| {
             // A lock writes the just-restored image using the pre-restore parking proof.
-            self.config
-                .encode_into_bytes(&mut self.parked_persistence.save);
+            self.request_active_config_persistence();
             let save = self.parked_persistence.claim_save(proof);
             let stored = save.write(io, true);
             self.finish_parked_config_persistence(stored, now);
@@ -583,7 +584,9 @@ impl FloatOutBoyPackageState {
             previous.hardware_led_config_bytes() != config.hardware_led_config_bytes();
         let effects_changed = previous.led_effects_bytes() != config.led_effects_bytes();
         let control_changed = !self.startup_configured() || !previous.control_section_eq(config);
-        *self.active_config_mut() = *config;
+        if control_changed || *previous != *config {
+            *self.active_config_mut() = *config;
+        }
         if control_changed {
             self.reconfigure_active_config();
         }
@@ -627,7 +630,7 @@ impl FloatOutBoyPackageState {
     ) {
         self.apply_settings(config, config.bms().monitoring_config());
         self.record_persisted_config(outcome);
-        self.idle_ticks = now;
+        self.idle_reminder.reset(now);
     }
 
     pub(in crate::package) fn begin_startup_configure(

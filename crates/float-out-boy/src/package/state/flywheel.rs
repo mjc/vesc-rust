@@ -1,7 +1,7 @@
 use super::{FloatOutBoyBeeperAlert, FloatOutBoyRunState};
-use super::{FloatOutBoyMode, FloatOutBoyPackageState, RestoreKind};
+use super::{FloatOutBoyMode, FloatOutBoyPackageState};
 use crate::config::FloatOutBoyFlywheelConfig;
-use vescpkg_rs::{Angle, Ratio, VescSeconds};
+use vescpkg_rs::Angle;
 
 const FLYWHEEL_COMMAND_ARMED: u8 = 0x80;
 const FLYWHEEL_COMMAND_MASK: u8 = 0x7f;
@@ -65,16 +65,10 @@ impl FloatOutBoyFlywheelOffsets {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ActiveFlywheelSession {
-    config: FloatOutBoyFlywheelConfig,
-    abort: bool,
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct FloatOutBoyFlywheelRuntime {
     offsets: FloatOutBoyFlywheelOffsets,
-    active: Option<ActiveFlywheelSession>,
+    abort: bool,
 }
 
 impl FloatOutBoyFlywheelRuntime {
@@ -82,7 +76,7 @@ impl FloatOutBoyFlywheelRuntime {
         vescpkg_rs::init_zeroed_in_place!(FloatOutBoyFlywheelRuntime {
             zeroed {},
             offsets: FloatOutBoyFlywheelOffsets::default(),
-            active: None,
+            abort: false,
         })
     }
 
@@ -90,30 +84,17 @@ impl FloatOutBoyFlywheelRuntime {
         self.offsets
     }
 
-    pub(super) fn latch_abort(&mut self, abort: bool) {
-        if abort && let Some(active) = &mut self.active {
-            active.abort = true;
-        }
+    pub(super) fn latch_abort(&mut self) {
+        self.abort = true;
     }
 
     pub(super) fn should_stop(self, footpad_pressed: bool) -> bool {
-        footpad_pressed || self.active.is_some_and(|active| active.abort)
+        footpad_pressed || self.abort
     }
 
-    pub(super) fn activate(
-        &mut self,
-        config: FloatOutBoyFlywheelConfig,
-        (pitch, roll): (Angle, Angle),
-    ) {
+    pub(super) fn activate(&mut self, (pitch, roll): (Angle, Angle)) {
         self.offsets = FloatOutBoyFlywheelOffsets::calibrated(pitch, roll);
-        self.active = Some(ActiveFlywheelSession {
-            config,
-            abort: false,
-        });
-    }
-
-    fn deactivate(&mut self) {
-        self.active = None;
+        self.abort = false;
     }
 }
 
@@ -127,20 +108,6 @@ pub(in crate::package) enum FloatOutBoyFlywheelRequest {
 }
 
 impl FloatOutBoyFlywheelRequest {
-    pub(super) const fn konami_start() -> Self {
-        Self::Start {
-            recalibrate: true,
-            config: FloatOutBoyFlywheelConfig {
-                kp_raw: 0,
-                kp2_raw: 0,
-                duty_angle_raw: 0,
-                duty_threshold_raw: 0,
-                duty_speed_half_deg_s: 10,
-                relaxed_roll: false,
-            },
-        }
-    }
-
     pub(in crate::package) fn from_payload(
         [command, kp, kp2, duty_angle, duty_threshold, _]: [u8; 6],
         duty_speed: Option<u8>,
@@ -171,27 +138,33 @@ impl FloatOutBoyFlywheelRequest {
     }
 }
 
+/// Proof that flywheel was deactivated and must restore persisted settings
+/// before exposing `Normal` mode.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "flywheel exit must restore persisted config before exposing Normal mode"]
+pub(in crate::package) struct FlywheelExit(());
+
 impl FloatOutBoyPackageState {
-    pub(in crate::package) fn prepare_flywheel_request_at(
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn handle_flywheel_request(
         &mut self,
         request: FloatOutBoyFlywheelRequest,
-        current_attitude: Option<(Angle, Angle)>,
-    ) -> Option<RestoreKind> {
-        let ride_state = self.all_data_payloads.ride_state();
-        let request_allowed = match ride_state.mode() {
-            FloatOutBoyMode::Normal => ride_state.run_state() == FloatOutBoyRunState::Ready,
-            FloatOutBoyMode::Flywheel => true,
-            FloatOutBoyMode::Handtest => false,
-        };
-        if !request_allowed {
-            return None;
-        }
-        let FloatOutBoyFlywheelRequest::Start {
-            recalibrate,
-            config,
-        } = request
-        else {
-            return Some(self.stop_flywheel_command());
+        io: &vescpkg_rs::FirmwareEffects,
+        now: vescpkg_rs::SystemInstant,
+    ) {
+        use FloatOutBoyFlywheelRequest::{Start, Stop};
+        use FloatOutBoyMode::{Flywheel, Normal};
+
+        let ride = self.all_data_payloads.ride_state();
+        let can_start = ride.mode() == Flywheel
+            || (ride.mode() == Normal && ride.run_state() == FloatOutBoyRunState::Ready);
+        let (recalibrate, config) = match request {
+            Stop if ride.mode() == Flywheel => return self.stop_flywheel_command(io, now),
+            Start {
+                recalibrate,
+                config,
+            } if can_start => (recalibrate, config),
+            _ => return,
         };
         let offsets = if let Some(saved) = self.flywheel.offsets.0
             && !recalibrate
@@ -199,99 +172,93 @@ impl FloatOutBoyPackageState {
             self.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
             saved
         } else {
-            let (pitch, roll) = current_attitude.unwrap_or_else(|| {
-                (
-                    self.all_data_payloads.pitch(),
-                    self.all_data_payloads.roll(),
-                )
-            });
+            let pitch = self.all_data_payloads.pitch();
+            let roll = self.all_data_payloads.roll();
             if pitch.abs() < Angle::from_degrees(70.0) {
-                if self.flywheel.active.is_some() {
-                    return Some(self.stop_flywheel_command());
+                if ride.mode() == Flywheel {
+                    self.stop_flywheel_command(io, now);
                 }
-                self.reset_flywheel_ride_state();
-                return None;
+                return;
             }
             self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
             (pitch, roll)
         };
 
+        self.enter_flywheel(config, offsets);
+    }
+
+    pub(super) fn start_flywheel_from_konami(&mut self, (pitch, roll): (Angle, Angle)) {
+        let config = FloatOutBoyFlywheelConfig {
+            kp_raw: 0,
+            kp2_raw: 0,
+            duty_angle_raw: 0,
+            duty_threshold_raw: 0,
+            duty_speed_half_deg_s: 10,
+            relaxed_roll: false,
+        };
+        self.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
+        self.enter_flywheel(config, (pitch, roll));
+    }
+
+    fn enter_flywheel(&mut self, config: FloatOutBoyFlywheelConfig, offsets: (Angle, Angle)) {
         self.set_ride_mode(FloatOutBoyMode::Flywheel);
         self.config.apply_flywheel_overrides(config);
-        self.flywheel.activate(config, offsets);
+        self.flywheel.activate(offsets);
         self.reconfigure_active_config();
-        None
     }
 
-    fn stop_flywheel_command(&mut self) -> RestoreKind {
-        self.reset_flywheel_ride_state();
-        self.prepare_flywheel_restore();
-        self.active_config_dirty = true;
-        RestoreKind::Flywheel
+    pub(super) fn begin_flywheel_exit(&mut self) -> FlywheelExit {
+        self.beeper.on(true);
+        self.flywheel.abort = false;
+        self.invalidate_imu_config();
+        FlywheelExit(())
     }
 
-    fn reset_flywheel_ride_state(&mut self) {
-        let ride_state = self
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn complete_flywheel_exit(
+        &mut self,
+        _exit: FlywheelExit,
+        io: &vescpkg_rs::FirmwareEffects,
+        now: vescpkg_rs::SystemInstant,
+    ) {
+        self.restore_special_mode_exit(io, now);
+    }
+
+    fn stop_flywheel_command(
+        &mut self,
+        io: &vescpkg_rs::FirmwareEffects,
+        now: vescpkg_rs::SystemInstant,
+    ) {
+        let ride = self
             .all_data_payloads
             .ride_state()
-            .with_mode(FloatOutBoyMode::Normal)
             .with_run_state(FloatOutBoyRunState::Ready)
             .with_wheelslip(crate::protocol::FloatOutBoyWheelSlipState::None);
-        self.all_data_payloads.set_ride_state(ride_state);
-    }
-
-    pub(super) fn prepare_flywheel_restore(&mut self) {
-        self.beeper.on(true);
-        self.flywheel.deactivate();
-        self.invalidate_imu_config();
-    }
-
-    pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {
-        self.flywheel.active.map_or_else(
-            || self.config.duty_pushback_threshold(),
-            |active| active.config.duty_threshold(),
-        )
-    }
-
-    pub(super) fn runtime_duty_pushback_angle(&self) -> Angle {
-        self.flywheel.active.map_or_else(
-            || self.config.duty_pushback_angle(),
-            |active| active.config.duty_angle(),
-        )
+        self.all_data_payloads.set_ride_state(ride);
+        // Main drains commands before it reads the last callback. Seed board
+        // coordinates now and reject any frame from the old balance epoch.
+        let attitude = io.firmware().imu().rpy();
+        self.all_data_payloads.pitch = attitude.pitch();
+        self.all_data_payloads.roll = attitude.roll();
+        self.all_data_payloads.balance_pitch = attitude.pitch();
+        self.reset_balance_loop();
+        let exit = self.begin_flywheel_exit();
+        self.complete_flywheel_exit(exit, io, now);
     }
 
     #[cfg(test)]
     pub(super) fn runtime_duty_pushback_step(&self) -> Angle {
-        self.runtime_duty_pushback_step_elapsed(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD)
-    }
-
-    pub(super) fn runtime_duty_pushback_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
-        let speed = self.flywheel.active.map_or_else(
-            || self.config.duty_pushback_speed(),
-            |active| active.config.duty_speed(),
-        );
-        vesc_units::numeric::angle_step(speed, elapsed)
+        vesc_units::numeric::angle_step(
+            self.config.duty_pushback_speed(),
+            crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn runtime_tiltback_return_step(&self) -> Angle {
-        self.runtime_tiltback_return_step_elapsed(crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD)
-    }
-
-    pub(super) fn runtime_tiltback_return_step_elapsed(&self, elapsed: VescSeconds) -> Angle {
-        let speed = self.flywheel.active.map_or_else(
-            || self.config.tiltback_return_speed(),
-            |active| active.config.duty_speed(),
-        );
-        vesc_units::numeric::angle_step(speed, elapsed)
-    }
-
-    pub(super) fn runtime_balance_loop_config(&self) -> crate::balance::LoopConfig {
-        let mut config = self.config.balance_loop_config();
-        if let Some(flywheel) = self.flywheel.active {
-            config.kp = flywheel.config.kp();
-            config.kp2 = flywheel.config.kp2();
-        }
-        config
+        vesc_units::numeric::angle_step(
+            self.config.tiltback_return_speed(),
+            crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+        )
     }
 }

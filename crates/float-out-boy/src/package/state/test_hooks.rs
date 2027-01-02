@@ -49,8 +49,7 @@ impl FloatOutBoyShared {
         let mut raw = [0_u8; FLOAT_OUT_BOY_CONFIG_LEN];
         state.config.encode_into_bytes(&mut raw);
         let (main_to_imu, mut main_tx) = vescpkg_rs::Seqlock::new_pair(fast);
-        let (imu_to_main, imu_tx) =
-            vescpkg_rs::Seqlock::new_pair(imu_callback::ImuToMainTelemetry::default());
+        let (imu_to_main, imu_tx) = vescpkg_rs::Seqlock::new_unwritten();
         let (ride_telemetry, _) = vescpkg_rs::Seqlock::new_pair(ride);
         let (active_config, _) = vescpkg_rs::Seqlock::new_pair(raw);
         let (alerts_history, _) = vescpkg_rs::Seqlock::new_pair(state.alert_tracker);
@@ -144,14 +143,14 @@ impl FloatOutBoyShared {
         self.main_state
             .with_mut(&mut seed.main_state, |state| {
                 let out = f(state);
-                let prev_dirty = state.active_config_dirty;
+                let prev_dirty = state.active_config_publish;
                 let prev_alerts_dirty = state.alerts_dirty;
                 let prev_published = state.main_to_aux_publish;
-                state.active_config_dirty = true;
+                state.active_config_publish = ConfigPublication::Encode;
                 state.alerts_dirty = true;
                 self.publish_initial(state, &mut seed.tx);
                 self.publish_main_to_aux(state, &mut seed.tx.tx);
-                state.active_config_dirty = prev_dirty;
+                state.active_config_publish = prev_dirty;
                 state.alerts_dirty = prev_alerts_dirty;
                 state.main_to_aux_publish = prev_published;
                 out
@@ -186,7 +185,6 @@ impl FloatOutBoyPackageState {
         Self {
             runtime_board_setpoint: all_data_payloads.setpoints().board(),
             all_data_payloads,
-            last_idle_ticks: SystemInstant::default(),
             ..Self::default()
         }
     }
@@ -314,7 +312,7 @@ impl FloatOutBoyPackageState {
             sampled_at,
             (clock, motor),
         ) {
-            self.ingest_imu_telemetry(accepted.published_for_test());
+            self.ingest_imu_telemetry(accepted.frame_for_test());
         }
     }
 
@@ -341,9 +339,7 @@ impl FloatOutBoyPackageState {
         let frame = self
             .test_imu
             .run_control_sample_cached(sample, imu_pitch, imu_roll, motor, now);
-        if let Some(sample) = frame.published() {
-            self.ingest_imu_telemetry(sample);
-        }
+        self.ingest_imu_telemetry(&frame);
     }
 
     pub(in crate::package) fn test_imu_core_for_test(&self) -> imu_callback::ImuCore {
@@ -374,8 +370,6 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn initialize_time_epochs(&mut self, now: SystemInstant) {
         self.engage_ticks = now;
-        self.idle_voltage = BatteryVoltage::default();
-        self.last_idle_ticks = now;
         self.initialize_shared_time_epochs(now);
     }
 
@@ -414,7 +408,7 @@ impl FloatOutBoyPackageState {
         footpad_adc1: AdcVoltage,
         footpad_adc2: AdcVoltage,
         system_time_ticks: SystemInstant,
-    ) -> Option<RestoreKind> {
+    ) -> Option<FlywheelExit> {
         if !self.motor_config.initialized {
             let settings = vescpkg_rs::test_support::with_firmware_effects(|effects| {
                 effects.firmware().settings()
@@ -436,7 +430,7 @@ impl FloatOutBoyPackageState {
                 command.apply(effects.firmware().audio());
             });
         }
-        effects.restore
+        effects.flywheel_exit
     }
 
     pub(in crate::package) fn refresh_motor_runtime_state(
@@ -472,15 +466,21 @@ impl FloatOutBoyPackageState {
         system_time_ticks: SystemInstant,
     ) -> bool {
         let snapshot = motor_runtime::snapshot_motor_runtime(telemetry);
-        ride_transition::refresh(
+        let (exit, _) = ride_transition::refresh(
             self,
             &snapshot,
             &ImuRuntimeSnapshot::sample(imu, self.all_data_payloads.ride_state().run_state()),
             system_time_ticks,
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
-        )
-        .0
-        .is_some()
+        );
+        if let Some(exit) = exit {
+            vescpkg_rs::test_support::with_firmware_effects(|io| {
+                self.complete_flywheel_exit(exit, io, system_time_ticks);
+            });
+            true
+        } else {
+            false
+        }
     }
 
     // Test-only 1-line forwarders retained for unowned test files.
@@ -514,7 +514,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn refresh_idle_epoch(&mut self, now: SystemInstant) {
-        self.idle_ticks = now;
+        self.idle_reminder.reset(now);
     }
 
     pub(super) fn refresh_led_config_runtime_state(&mut self) {

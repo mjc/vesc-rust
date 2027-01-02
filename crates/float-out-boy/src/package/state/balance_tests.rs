@@ -72,7 +72,9 @@ fn active_balance_loop_config_tracks_seeded_handtest_and_restored_settings() {
         FloatOutBoyRunState::Ready,
         FloatOutBoyMode::Normal,
     );
-    assert_eq!(state.prepare_handtest_command(true), None);
+    vescpkg_rs::test_support::with_firmware_effects(|io| {
+        state.handle_handtest_command(true, io, vescpkg_rs::SystemInstant::from_ticks(0));
+    });
     assert_eq!(
         state.main_to_imu_cfg_payload().active_balance_loop_config,
         state.config.balance_loop_config()

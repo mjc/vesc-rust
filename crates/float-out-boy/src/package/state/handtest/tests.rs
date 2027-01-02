@@ -34,7 +34,9 @@ fn handtest_request_selects_mode_only_while_ready_like_float_out_boy() {
         ),
     ] {
         let mut state = board(run_state, mode);
-        assert_eq!(state.prepare_handtest_command(true), None);
+        vescpkg_rs::test_support::with_firmware_effects(|io| {
+            state.handle_handtest_command(true, io, vescpkg_rs::SystemInstant::from_ticks(0));
+        });
         assert_eq!(state.all_data_payloads().ride_state().mode(), expected);
     }
 }
@@ -92,7 +94,7 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
     let firmware = FirmwareTest::new();
     firmware.set_clock_ticks(42);
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
-    state.idle_ticks = SystemInstant::from_ticks(7);
+    state.idle_reminder.reset(SystemInstant::from_ticks(7));
 
     assert!(send(
         &mut state,
@@ -104,7 +106,10 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
             1,
         ],
     ));
-    assert_eq!(state.idle_ticks, SystemInstant::from_ticks(7));
+    assert_eq!(
+        state.idle_reminder,
+        crate::package::state::IdleReminder::new(SystemInstant::from_ticks(7))
+    );
 
     assert!(send(
         &mut state,
@@ -116,7 +121,10 @@ fn handtest_disable_only_refreshes_idle_epoch_like_refloat_configure() {
             0,
         ],
     ));
-    assert_eq!(state.idle_ticks, SystemInstant::from_ticks(99));
+    assert_eq!(
+        state.idle_reminder,
+        crate::package::state::IdleReminder::new(SystemInstant::from_ticks(99))
+    );
 }
 
 #[test]

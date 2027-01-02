@@ -12,8 +12,8 @@ use vescpkg_rs::test_support::FirmwareTest;
 use vescpkg_rs::*;
 
 impl super::AcceptedSample {
-    pub(in crate::package) fn published_for_test(&self) -> crate::package::state::PublishedImu<'_> {
-        self.frame.published().unwrap()
+    pub(in crate::package) fn frame_for_test(&self) -> &ImuToMainTelemetry {
+        &self.frame
     }
 }
 
@@ -500,6 +500,7 @@ fn publish_outputs_skips_rejected_samples() {
     let clock = firmware.clock();
     firmware.set_timer_ticks(0);
     let start = clock.high_res_now();
+    assert_eq!(shared.imu_to_main.try_read(), None);
     imu.process_sample(
         &shared,
         pitch_rate_imu_sample(),
@@ -510,7 +511,6 @@ fn publish_outputs_skips_rejected_samples() {
     );
     let first_version = shared.imu_to_main.version();
     let first = shared.imu_to_main.try_read().unwrap();
-    assert!(first.published().is_some());
     assert_eq!(shared.recorder_queue.len(), 1);
 
     firmware.set_timer_ticks(100_000);
@@ -539,12 +539,11 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     state.refresh_idle_epoch(SystemInstant::from_ticks(10));
     let mut frame = ImuToMainTelemetry {
         balance_current: MotorCurrent::new(Current::from_amps(12.5)),
-        published: true,
         applied_balance_reset_epoch: 0,
         last_sample_ticks: SystemInstant::from_ticks(5),
         ..ImuToMainTelemetry::default()
     };
-    state.ingest_imu_telemetry(frame.published().unwrap());
+    state.ingest_imu_telemetry(&frame);
     assert_f32_eq!(
         state
             .all_data_payloads()
@@ -574,7 +573,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
 
     // A stale IMU telemetry snapshot from epoch 0 must NOT restore 12.5 A.
     frame.applied_balance_reset_epoch = 0;
-    state.ingest_imu_telemetry(frame.published().unwrap());
+    state.ingest_imu_telemetry(&frame);
     assert_f32_eq!(
         state
             .all_data_payloads()
@@ -587,7 +586,7 @@ fn stale_pre_reset_imu_telemetry_does_not_overwrite_zeroed_balance_current() {
     // Once IMU publishes with the new epoch, its current is accepted again.
     frame.applied_balance_reset_epoch = new_epoch;
     frame.balance_current = MotorCurrent::new(Current::from_amps(2.5));
-    state.ingest_imu_telemetry(frame.published().unwrap());
+    state.ingest_imu_telemetry(&frame);
     assert_f32_eq!(
         state
             .all_data_payloads()
@@ -622,8 +621,11 @@ fn inactive_ready_move_resets_integral_and_brakes_instead_of_driving() {
 
 #[test]
 fn published_at_tick_zero_is_distinct_from_the_initial_frame() {
-    assert!(ImuToMainTelemetry::default().published().is_none());
     let firmware = FirmwareTest::new();
+    let (lock, mut tx) = Seqlock::<ImuToMainTelemetry, super::ImuToMainTag>::new_unwritten();
+    let mut scratch = core::mem::MaybeUninit::uninit();
+    assert_eq!(lock.read_into_uninit_checked(&mut scratch), Ok(None));
+
     let frame = ImuCore::new().run_control_sample_cached(
         pitch_rate_imu_sample(),
         Angle::ZERO,
@@ -631,5 +633,11 @@ fn published_at_tick_zero_is_distinct_from_the_initial_frame() {
         firmware.motor(),
         SystemInstant::from_ticks(0),
     );
-    assert!(frame.published().is_some());
+    lock.write_ref(&mut tx, &frame);
+    assert_eq!(
+        lock.read_into_uninit_checked(&mut scratch)
+            .unwrap()
+            .copied(),
+        Some(frame)
+    );
 }

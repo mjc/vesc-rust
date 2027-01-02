@@ -555,7 +555,8 @@ impl FloatOutBoyPackageState {
             target
                 .runtime(RuntimeTune::new(payload))?
                 .apply()
-                .idle_ticks = now;
+                .idle_reminder
+                .reset(now);
             Some(())
         })
         .flatten()
@@ -593,7 +594,7 @@ impl<'s> NormalConfigTarget<'s> {
             }
             TuneEdit::Defaults => self.defaults()?.apply(),
         };
-        state.idle_ticks = now;
+        state.idle_reminder.reset(now);
         Some(())
     }
 

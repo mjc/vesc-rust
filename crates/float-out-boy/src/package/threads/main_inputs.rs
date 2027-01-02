@@ -2,9 +2,7 @@
 
 use crate::package::FloatOutBoyShared;
 use crate::package::app_data::MainCommand;
-use crate::package::state::{
-    ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag, RestoreKind,
-};
+use crate::package::state::{ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag};
 use vescpkg_rs::{ConsumerPerm, FirmwareEffects, SystemInstant};
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -107,19 +105,15 @@ fn drain_main_cmd_queue(
                     state.flush_parked_config_persistence(io, now, false, should_terminate)
                         == ConfigPersistenceOutcome::Attempted;
             }
-            MainCommand::CfgRestore => state.queue_config_restore(RestoreKind::Settings),
+            MainCommand::CfgRestore => state.queue_config_restore(),
             MainCommand::Lock { disabled } => {
                 state.queue_config_lock(disabled);
             }
             MainCommand::Handtest { enabled } => {
-                if let Some(kind) = state.prepare_handtest_command(enabled) {
-                    state.queue_config_restore(kind);
-                }
+                state.handle_handtest_command(enabled, io, now);
             }
             MainCommand::Flywheel(request) => {
-                if let Some(kind) = state.prepare_flywheel_request_at(request, None) {
-                    state.queue_config_restore(kind);
-                }
+                state.handle_flywheel_request(request, io, now);
             }
             MainCommand::Tune(ref tune) => {
                 state.apply_tune_edit(tune, now);

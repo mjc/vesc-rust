@@ -242,7 +242,6 @@ pub(in crate::package) struct ImuToMainTelemetry {
     pub(in crate::package) latency_excess_ms: f32,
     pub(in crate::package) last_sample_ticks: SystemInstant,
     pub(in crate::package) idle_brake: IdleBrakeState,
-    pub(in crate::package) published: bool,
     pub(in crate::package) applied_balance_reset_epoch: u32,
 }
 
@@ -390,7 +389,6 @@ impl ImuCore {
             latency_excess_ms: self.latency_tracker.excess_ms(),
             last_sample_ticks,
             idle_brake: self.motor_control.idle_brake,
-            published: true,
             applied_balance_reset_epoch: self.last_balance_reset_epoch,
         }
     }

@@ -138,7 +138,7 @@ impl FloatOutBoyPackageState {
             FloatOutBoySetpointAdjustment::PushbackDuty => {
                 let duty_cycle = self.all_data_payloads.duty_cycle().magnitude();
                 let duty_solid_threshold = Ratio::clamped(
-                    self.runtime_duty_pushback_threshold().as_ratio()
+                    self.config.duty_pushback_threshold().as_ratio()
                         + config.duty_solid_offset().as_ratio(),
                 );
                 Some(if duty_cycle > duty_solid_threshold {

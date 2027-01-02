@@ -83,14 +83,7 @@ fn refresh_imu_and_finish_flywheel_restore(
     firmware: &FirmwareTest,
     now: SystemInstant,
 ) -> bool {
-    let restore = state.refresh_imu_runtime_state(firmware.telemetry(), &firmware.imu(), now);
-    if restore {
-        let (loaded, outcome) = firmware.with_effects(load_persisted_config);
-        state.begin_restore_persisted_config(&loaded, outcome, now);
-        firmware.with_effects(migrate_legacy_firmware_imu_settings);
-        state.alert_after_configure();
-    }
-    restore
+    state.refresh_imu_runtime_state(firmware.telemetry(), &firmware.imu(), now)
 }
 
 fn refresh_konami_at(state: &mut FloatOutBoyPackageState, pitch: Angle, ticks: u32) {
@@ -160,11 +153,11 @@ fn flywheel_uses_unserialized_command_values_like_float_out_boy_runtime() {
     // C compares against the live `cfg[4] * 0.01f` value; rounding during
     // scaled float16 serialization now also preserves `0.2` on read-back.
     assert_eq!(
-        state.runtime_duty_pushback_threshold(),
+        state.config.duty_pushback_threshold(),
         WireByte::new(20).scaled(0.01, 0.0, Ratio::from_ratio_const)
     );
     assert_eq!(
-        state.runtime_duty_pushback_angle(),
+        state.config.duty_pushback_angle(),
         WireByte::new(3).scaled(0.1, 0.0, Angle::from_degrees)
     );
     let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
@@ -193,12 +186,9 @@ fn flywheel_zero_override_bytes_use_typed_runtime_defaults() {
     let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
     assert_eq!(balance.kp, AngleCurrentGain::new(8.0));
     assert_eq!(balance.kp2, RateCurrentGain::new(0.3));
+    assert_eq!(state.config.duty_pushback_angle(), Angle::from_degrees(2.0),);
     assert_eq!(
-        state.runtime_duty_pushback_angle(),
-        Angle::from_degrees(2.0),
-    );
-    assert_eq!(
-        state.runtime_duty_pushback_threshold(),
+        state.config.duty_pushback_threshold(),
         Ratio::from_ratio_const(0.1),
     );
 }
@@ -268,7 +258,7 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         let firmware = FirmwareTest::new();
         firmware.set_clock_ticks(42);
         let mut state = ready_board(Angle::from_degrees(80.0), Angle::ZERO);
-        state.idle_ticks = SystemInstant::from_ticks(7);
+        state.idle_reminder.reset(SystemInstant::from_ticks(7));
         assert!(state.config.edit_via_wire(|editor| {
             assert!(editor.set(
                 crate::config::FloatOutBoyBalanceConfig::KP_FIELD,
@@ -285,8 +275,8 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
             let _ = state.tick_beeper();
         }
         let persisted = state.config;
-        let duty_threshold = state.runtime_duty_pushback_threshold();
-        let duty_angle = state.runtime_duty_pushback_angle();
+        let duty_threshold = state.config.duty_pushback_threshold();
+        let duty_angle = state.config.duty_pushback_angle();
         let duty_step = state.runtime_duty_pushback_step();
         let return_step = state.runtime_tiltback_return_step();
         let balance = state.main_to_imu_cfg_payload().active_balance_loop_config;
@@ -300,7 +290,10 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
         for _ in 0..900 {
             let _ = state.tick_beeper();
         }
-        assert_eq!(state.idle_ticks, SystemInstant::from_ticks(7));
+        assert_eq!(
+            state.idle_reminder,
+            crate::package::state::IdleReminder::new(SystemInstant::from_ticks(7))
+        );
         set_ride_state(&mut state, run_state);
         set_footpad(&mut state, FloatOutBoyFootpadState::None);
         assert!(send(
@@ -309,15 +302,18 @@ fn flywheel_stop_from_ready_or_running_restores_config_and_runtime_derivations()
             99,
             &flywheel_packet(&[0x80, 0, 0, 0, 0, 0]),
         ));
-        assert_eq!(state.idle_ticks, SystemInstant::from_ticks(99));
+        assert_eq!(
+            state.idle_reminder,
+            crate::package::state::IdleReminder::new(SystemInstant::from_ticks(99))
+        );
 
         assert_eq!(
             state.all_data_payloads().ride_state().mode(),
             FloatOutBoyMode::Normal,
         );
         assert_eq!(state.config, persisted);
-        assert_eq!(state.runtime_duty_pushback_threshold(), duty_threshold);
-        assert_eq!(state.runtime_duty_pushback_angle(), duty_angle);
+        assert_eq!(state.config.duty_pushback_threshold(), duty_threshold);
+        assert_eq!(state.config.duty_pushback_angle(), duty_angle);
         assert_eq!(state.runtime_duty_pushback_step(), duty_step);
         assert_eq!(state.runtime_tiltback_return_step(), return_step);
         assert_eq!(
@@ -392,6 +388,8 @@ fn flywheel_runtime_applies_calibrated_pitch_and_roll_offsets() {
         Angle::from_degrees(80.0),
         Angle::from_degrees(12.0),
     ));
+    // A pressed pad requests an exit, which reports uncalibrated board angles.
+    set_footpad(&mut state, FloatOutBoyFootpadState::None);
     assert!(send(
         &mut state,
         &firmware,
@@ -411,6 +409,7 @@ fn flywheel_runtime_applies_calibrated_pitch_and_roll_offsets() {
     );
 
     let payloads = state.all_data_payloads();
+    assert_eq!(payloads.ride_state().mode(), FloatOutBoyMode::Flywheel);
     assert!((payloads.pitch() - Angle::from_degrees(5.0)).abs() < Angle::from_degrees(0.001));
     assert!((payloads.roll() - Angle::from_degrees(3.0)).abs() < Angle::from_degrees(0.001));
     assert!(

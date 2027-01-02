@@ -1,8 +1,8 @@
 //! Worker permissions, shared storage, and publication of Main snapshots.
 use super::{
-    AuxPublishState, DataRecorderDomain, FloatOutBoyInternalLedOwner, FloatOutBoyPackageState,
-    MotorConfigSnapshot, PublishedImu, RecorderConsTag, RecorderProdTag, RecorderSampleFrame,
-    RideData, RuntimeFlagsSnapshot, StartupSignal, data_recorder, lcm,
+    AuxPublishState, ConfigPublication, DataRecorderDomain, FloatOutBoyInternalLedOwner,
+    FloatOutBoyPackageState, MotorConfigSnapshot, RecorderConsTag, RecorderProdTag,
+    RecorderSampleFrame, RideData, RuntimeFlagsSnapshot, StartupSignal, data_recorder, lcm,
 };
 use crate::config::FLOAT_OUT_BOY_CONFIG_LEN;
 use crate::package::{app_data, custom_config, imu_callback, threads};
@@ -190,7 +190,7 @@ impl FloatOutBoyShared {
         let (main_to_imu, main_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         let (main_to_imu_cfg, cfg_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         let (main_to_imu_events, events_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
-        let (imu_to_main, imu_tx) = vescpkg_rs::Seqlock::init_in_place_zeroed();
+        let (imu_to_main, imu_tx) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         let (ride_telemetry, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
         // Thread setup publishes the selected image before any reader can run.
         let (active_config, _) = vescpkg_rs::Seqlock::init_in_place_unwritten();
@@ -262,12 +262,11 @@ impl FloatOutBoyShared {
         (init, tokens, imu_perms, app_perms)
     }
 
-    pub(in crate::package) fn with_imu_sample(&self, consume: impl FnOnce(PublishedImu<'_>)) {
-        let _ = self.imu_to_main.read_with(|frame| {
-            if let Some(sample) = frame.published() {
-                consume(sample);
-            }
-        });
+    pub(in crate::package) fn with_imu_sample(
+        &self,
+        consume: impl FnOnce(&imu_callback::ImuToMainTelemetry),
+    ) {
+        let _ = self.imu_to_main.read_with(consume);
     }
 
     /// Attempt final teardown of the internal LED driver during package stop.
@@ -312,9 +311,14 @@ impl FloatOutBoyShared {
     fn publish_snapshots(&self, state: &mut FloatOutBoyPackageState, tx: &mut MainPublishPerms) {
         self.publish_main_to_imu(state, tx);
         self.publish_ride_telemetry(state, &mut tx.tx);
-        if state.active_config_dirty {
-            self.publish_active_config(state, &mut tx.tx);
+        match state.active_config_publish {
+            ConfigPublication::Published => {}
+            ConfigPublication::FromSave => self
+                .active_config
+                .write_ref(&mut tx.tx, state.parked_persistence.saved_image()),
+            ConfigPublication::Encode => self.publish_active_config(state, &mut tx.tx),
         }
+        state.active_config_publish = ConfigPublication::Published;
         if let Some(ack) = state.pending_config_ack.take() {
             self.pending_config.mark_applied(ack);
         }
@@ -374,15 +378,14 @@ impl FloatOutBoyShared {
 
     #[cold]
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn publish_active_config(
+    fn publish_active_config(
         &self,
-        state: &mut FloatOutBoyPackageState,
+        state: &FloatOutBoyPackageState,
         perm: &mut vescpkg_rs::WriterPerm<MainWriterTag>,
     ) {
         let mut image = [0; FLOAT_OUT_BOY_CONFIG_LEN];
         state.config.encode_into_bytes(&mut image);
         self.active_config.write_ref(perm, &image);
-        state.active_config_dirty = false;
     }
 
     #[cold]

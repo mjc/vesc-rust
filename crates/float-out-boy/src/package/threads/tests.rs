@@ -1649,11 +1649,11 @@ fn execute_pending_persistence_falls_through_to_save_after_failed_restore() {
         Angle::from_degrees(8.5)
     ));
     state.commit_custom_config(&FloatOutBoyConfig::from_image(&pending), started);
-    state.queue_config_restore(crate::package::state::RestoreKind::Settings);
+    state.queue_config_restore();
 
     let wrote = firmware
         .with_effects(|effects| execute_pending_persistence(&mut state, effects, parked, false));
     assert!(wrote);
-    assert_eq!(state.pending_restores(), (None, None));
+    assert_eq!(state.pending_restores(), (None, false));
     assert!(firmware.eeprom_write_count() > writes_before);
 }

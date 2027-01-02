@@ -125,11 +125,12 @@ struct MainTickOutputs {
 #[cfg_attr(target_arch = "arm", inline(never))]
 fn prepare_main_thread_state_tick_at(
     state: &mut FloatOutBoyPackageState,
-    firmware: Firmware,
+    io: &FirmwareEffects,
     input: impl FnOnce() -> Option<ControllerInputSnapshot>,
     sample: &state::MainSample,
     system_time_ticks: SystemInstant,
 ) -> MainTickOutputs {
+    let firmware = io.firmware();
     state.refresh_controller_input(input, system_time_ticks, |at| {
         firmware.clock().high_res_elapsed_since(at)
     });
@@ -140,8 +141,8 @@ fn prepare_main_thread_state_tick_at(
         firmware.motor(),
         system_time_ticks,
     );
-    if let Some(kind) = effects.restore {
-        state.queue_config_restore(kind);
+    if let Some(exit) = effects.flywheel_exit {
+        state.complete_flywheel_exit(exit, io, system_time_ticks);
     }
     MainTickOutputs {
         audio: effects.audio,
@@ -164,8 +165,9 @@ pub(super) fn prepare_main_thread_state_tick(
     // A callback can commit during sampling. Read time under exclusive ownership
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
-    let outputs =
-        prepare_main_thread_state_tick_at(state, firmware, || input, sample, system_time_ticks);
+    let outputs = vescpkg_rs::test_support::with_firmware_effects(|io| {
+        prepare_main_thread_state_tick_at(state, io, || input, sample, system_time_ticks)
+    });
     (outputs.alert_level, outputs.audio, outputs.recorder_trigger)
 }
 
@@ -196,7 +198,6 @@ fn run_main_thread_startup(
     // Publish startup config immediately so the aux thread initializes LEDs.
     let publisher = shared.main_state.with_mut(&mut seed.main_state, |state| {
         state.engage_ticks = startup_time;
-        state.last_idle_ticks = startup_time;
         state.finish_startup_configure();
         drain_bms_sample_mailbox(shared, state);
         let rate = state.initialize_frequency_tracking(imu_frequency, frequency_epoch);
@@ -286,7 +287,7 @@ impl FloatOutBoyMainWorker {
             // Read time after ingesting IMU telemetry so a sample committed
             // during sampling or drain cannot appear to be in the future.
             let now = clock.now();
-            let outputs = prepare_main_thread_state_tick_at(state, firmware, input, &sample, now);
+            let outputs = prepare_main_thread_state_tick_at(state, io, input, &sample, now);
             let wrote_in_persistence =
                 execute_pending_persistence(state, io, now, should_terminate);
             if !wrote_in_drain && !wrote_in_persistence {

@@ -61,33 +61,18 @@ fn refresh_ready_alert(
     state: &mut FloatOutBoyPackageState,
     system_time_ticks: SystemInstant,
 ) -> Option<(FloatOutBoyBeepReason, FloatOutBoyBeeperAlert)> {
-    let mut alert = state
+    let alert = state
         .bms
         .take_ready_alert_reason(system_time_ticks, state.disengage_ticks)
         .map(|reason| (reason, FloatOutBoyBeeperAlert::Short(4)));
 
     // READY nags after 30 idle minutes, at most once per minute, and suppresses
     // the alert while pack voltage rises.
-    if state.idle_ticks != state.last_idle_ticks {
-        state.last_idle_ticks = state.idle_ticks;
-        state.idle_voltage = vescpkg_rs::BatteryVoltage::default();
-    }
-    if system_time_ticks.wrapping_duration_since(state.idle_ticks)
-        <= TickDuration::saturating_from_secs(1_800)
-    {
-        state.nag_ticks = system_time_ticks;
-    } else if system_time_ticks.wrapping_duration_since(state.nag_ticks)
-        > TickDuration::saturating_from_secs(60)
-    {
-        state.nag_ticks = system_time_ticks;
-        let voltage = state.all_data_payloads.motor_battery_voltage();
-        if voltage > state.idle_voltage {
-            state.idle_voltage = voltage;
-        } else if alert.is_none() {
-            alert = Some((FloatOutBoyBeepReason::Idle, FloatOutBoyBeeperAlert::Long(2)));
-        }
-    }
-    alert
+    let idle_due = state.idle_reminder.check(
+        system_time_ticks,
+        state.all_data_payloads.motor_battery_voltage(),
+    );
+    alert.or(idle_due.then_some((FloatOutBoyBeepReason::Idle, FloatOutBoyBeeperAlert::Long(2))))
 }
 
 struct ControlTick {
@@ -403,7 +388,7 @@ fn footpad_warning(state: &FloatOutBoyPackageState, tick: &ControlTick) -> bool 
 
 enum TickEffect {
     None,
-    RestoreFlywheel,
+    RestoreFlywheel(super::FlywheelExit),
     Engaged,
     Stopped,
 }
@@ -411,16 +396,14 @@ enum TickEffect {
 fn prepare_tick(
     state: &mut FloatOutBoyPackageState,
     ride_state: FloatOutBoyRideState,
+    offsets: super::FloatOutBoyFlywheelOffsets,
     imu: &ImuRuntimeSnapshot,
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
 ) -> ControlTick {
-    let attitude = state.flywheel.offsets().select_control_attitude(
-        ride_state.mode(),
-        imu.pitch,
-        imu.roll,
-        || state.all_data_payloads.balance_pitch,
-    );
+    let attitude = offsets.select_control_attitude(ride_state.mode(), imu.pitch, imu.roll, || {
+        state.all_data_payloads.balance_pitch
+    });
     state.ride_modifiers.aggregate_yaw(imu.yaw, elapsed);
     let (ride_state, darkride_alert) = state.darkride.refresh_state(
         ride_state,
@@ -439,20 +422,6 @@ fn prepare_tick(
         imu_roll: attitude.roll,
         motor_erpm: state.all_data_payloads.electrical_speed().rpm(),
         footpad: state.all_data_payloads.footpad().state(),
-    }
-}
-
-/// READY flywheel abort returns to NORMAL before startup/engage checks
-/// (`third_party/float-out-boy/src/main.c:957-963` via `1869-1873`).
-fn try_restore_flywheel(state: &mut FloatOutBoyPackageState, phase: &mut ControlTick) -> bool {
-    if phase.ride_state.mode() == FloatOutBoyMode::Flywheel
-        && state.flywheel.should_stop(!phase.footpad.is_clear())
-    {
-        state.prepare_flywheel_restore();
-        phase.ride_state = phase.ride_state.with_mode(FloatOutBoyMode::Normal);
-        true
-    } else {
-        false
     }
 }
 
@@ -484,9 +453,6 @@ fn refresh_ready(
     phase: &mut ControlTick,
     now: SystemInstant,
 ) -> TickEffect {
-    if try_restore_flywheel(state, phase) {
-        return TickEffect::RestoreFlywheel;
-    }
     let effect = if let Some(settled) = phase.settled(state, now)
         && evaluate_ready_engagement(state, &settled)
     {
@@ -708,14 +674,14 @@ fn protective_setpoint(
         reason: phase.beep_reason,
         alert: phase.beeper_alert,
     };
-    if duty > state.runtime_duty_pushback_threshold().as_ratio() {
+    if duty > state.config.duty_pushback_threshold().as_ratio() {
         return ProtectiveSetpoint {
             adjustment: if phase.ride_state.mode() == FloatOutBoyMode::Flywheel {
                 previous
             } else {
                 Adjustment::PushbackDuty
             },
-            target: directed(state.runtime_duty_pushback_angle()),
+            target: directed(state.config.duty_pushback_angle()),
             ..clear
         };
     }
@@ -771,7 +737,7 @@ fn protective_setpoint(
     if speed_threshold.is_positive() && speed.abs() > speed_threshold {
         ProtectiveSetpoint {
             adjustment: Adjustment::PushbackSpeed,
-            target: directional_angle(state.runtime_duty_pushback_angle(), speed.is_positive()),
+            target: directional_angle(state.config.duty_pushback_angle(), speed.is_positive()),
             reason: Reason::Speed,
             ..clear
         }
@@ -787,10 +753,8 @@ fn adjustment_step(
 ) -> Angle {
     use FloatOutBoySetpointAdjustment as Adjustment;
     let speed = match adjustment {
-        Adjustment::None => return state.runtime_tiltback_return_step_elapsed(elapsed),
-        Adjustment::PushbackSpeed | Adjustment::PushbackDuty => {
-            return state.runtime_duty_pushback_step_elapsed(elapsed);
-        }
+        Adjustment::None => state.config.tiltback_return_speed(),
+        Adjustment::PushbackSpeed | Adjustment::PushbackDuty => state.config.duty_pushback_speed(),
         Adjustment::ReverseStop => return Angle::from_degrees(100.0 * elapsed.as_seconds()),
         Adjustment::Centering => state.config.startup().startup_speed(),
         Adjustment::PushbackHighVoltage
@@ -999,13 +963,26 @@ pub(super) fn refresh(
     system_time_ticks: SystemInstant,
     elapsed: VescSeconds,
 ) -> (
-    Option<super::RestoreKind>,
+    Option<super::FlywheelExit>,
     Option<super::DataRecorderTrigger>,
 ) {
     use FloatOutBoyRunState as Run;
     let ride = state.all_data_payloads.ride_state();
+    // A Ready abort uses board coordinates for the whole tick, including
+    // Startup's initial setpoint. Keep the calibration for the next session.
+    let exit = (ride.mode() == FloatOutBoyMode::Flywheel
+        && (ride.run_state() == Run::Ready || imu.is_ready)
+        && state
+            .flywheel
+            .should_stop(!state.all_data_payloads.footpad().state().is_clear()))
+    .then(|| state.begin_flywheel_exit());
+    let offsets = if exit.is_some() {
+        super::FloatOutBoyFlywheelOffsets::default()
+    } else {
+        state.flywheel.offsets()
+    };
     let prepare = |state: &mut FloatOutBoyPackageState, ride| {
-        prepare_tick(state, ride, imu, system_time_ticks, elapsed)
+        prepare_tick(state, ride, offsets, imu, system_time_ticks, elapsed)
     };
 
     // Dispatch on the starting state. Startup exposes Ready to darkride but
@@ -1016,10 +993,9 @@ pub(super) fn refresh(
             let mut phase = prepare(state, ride.with_run_state(Run::Ready));
             phase.beep_reason = reason.unwrap_or(phase.beep_reason);
             phase.beeper_alert.get_or_insert(alert);
-            let restored = try_restore_flywheel(state, &mut phase);
             reset_runtime_vars(state, telemetry, phase.balance_pitch);
-            let effect = if restored {
-                TickEffect::RestoreFlywheel
+            let effect = if let Some(exit) = exit {
+                TickEffect::RestoreFlywheel(exit)
             } else {
                 state.beeper.off(false);
                 TickEffect::None
@@ -1028,7 +1004,12 @@ pub(super) fn refresh(
         }
         Run::Ready => {
             let mut phase = prepare(state, ride);
-            let effect = refresh_ready(state, telemetry, &mut phase, system_time_ticks);
+            let effect = if let Some(exit) = exit {
+                state.reset_balance_loop();
+                TickEffect::RestoreFlywheel(exit)
+            } else {
+                refresh_ready(state, telemetry, &mut phase, system_time_ticks)
+            };
             (phase, effect)
         }
         Run::Running => {
@@ -1051,7 +1032,7 @@ pub(super) fn refresh(
     phase.publish(state);
     match effect {
         TickEffect::None => (None, None),
-        TickEffect::RestoreFlywheel => (Some(super::RestoreKind::Flywheel), None),
+        TickEffect::RestoreFlywheel(exit) => (Some(exit), None),
         TickEffect::Engaged => (None, Some(super::DataRecorderTrigger::Start)),
         TickEffect::Stopped => {
             super::config_storage::refresh_disabled_state(state);
@@ -1111,5 +1092,52 @@ mod tests {
             Voltage::from_volts(1.885_289),
             current
         ));
+    }
+
+    #[test]
+    fn refresh_ready_alert_keeps_bms_priority_and_advances_idle_reminder() {
+        use super::{
+            FloatOutBoyBeepReason, FloatOutBoyBeeperAlert, FloatOutBoyPackageState, SystemInstant,
+            refresh_ready_alert,
+        };
+        use crate::config::BmsConfig;
+        use vescpkg_rs::{BatteryVoltage, BmsTemperature, BmsThresholds};
+
+        let mut state = FloatOutBoyPackageState::default();
+        let thresholds = BmsThresholds::try_new(
+            Voltage::from_volts(2.7),
+            Voltage::from_volts(4.3),
+            Voltage::from_volts(0.2),
+            BmsTemperature::from_degrees_celsius(0),
+            BmsTemperature::from_degrees_celsius(45),
+            BmsTemperature::from_degrees_celsius(60),
+        )
+        .expect("valid test BMS thresholds");
+        state.bms.configure(BmsConfig::Enabled(thresholds));
+        state
+            .bms
+            .initialize_start_epoch(SystemInstant::from_ticks(0));
+        state.bms.refresh(SystemInstant::from_ticks(500_000));
+
+        for (ticks, voltage) in [(18_600_001, 52.0), (19_200_002, 52.0), (19_800_003, 55.0)] {
+            state.all_data_payloads.motor_battery_voltage =
+                BatteryVoltage::new(Voltage::from_volts(voltage));
+            assert_eq!(
+                refresh_ready_alert(&mut state, SystemInstant::from_ticks(ticks)),
+                Some((
+                    FloatOutBoyBeepReason::BmsConnection,
+                    FloatOutBoyBeeperAlert::Short(4)
+                ))
+            );
+        }
+
+        // Once BMS alerts stop, lower voltage than the updated baseline fires Idle.
+        state.bms.configure(BmsConfig::Disabled);
+        state.all_data_payloads.motor_battery_voltage =
+            BatteryVoltage::new(Voltage::from_volts(54.0));
+        assert_eq!(
+            refresh_ready_alert(&mut state, SystemInstant::from_ticks(20_400_004)),
+            Some((FloatOutBoyBeepReason::Idle, FloatOutBoyBeeperAlert::Long(2),))
+        );
     }
 }

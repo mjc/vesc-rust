@@ -141,7 +141,7 @@ fn active_balance_loop_config_tracks_each_tune_edit_before_main_reconfigure() {
 fn runtime_tune_refreshes_idle_epoch_like_refloat_reconfigure() {
     let firmware = FirmwareTest::new();
     let mut state = new_state();
-    state.idle_ticks = SystemInstant::from_ticks(7);
+    state.idle_reminder.reset(SystemInstant::from_ticks(7));
 
     assert!(send(
         &mut state,
@@ -153,7 +153,10 @@ fn runtime_tune_refreshes_idle_epoch_like_refloat_reconfigure() {
         ],
     ));
 
-    assert_eq!(state.idle_ticks, SystemInstant::from_ticks(42));
+    assert_eq!(
+        state.idle_reminder,
+        crate::package::state::IdleReminder::new(SystemInstant::from_ticks(42))
+    );
 }
 
 #[test]
@@ -184,9 +187,12 @@ fn other_reconfigure_commands_refresh_idle_epoch_like_refloat() {
 
     for packet in packets {
         let mut state = new_state();
-        state.idle_ticks = SystemInstant::from_ticks(7);
+        state.idle_reminder.reset(SystemInstant::from_ticks(7));
         assert!(send(&mut state, &firmware, 42, packet));
-        assert_eq!(state.idle_ticks, SystemInstant::from_ticks(42));
+        assert_eq!(
+            state.idle_reminder,
+            crate::package::state::IdleReminder::new(SystemInstant::from_ticks(42))
+        );
     }
 }
 
@@ -196,11 +202,14 @@ fn runtime_tune_reconfigures_once_after_applying_all_blocks() {
     let mut state = new_state();
     let mut packet = RUNTIME_TUNE_PACKET.to_vec();
     packet.extend_from_slice(&[0x54, 0x63]);
-    state.idle_ticks = SystemInstant::from_ticks(7);
+    state.idle_reminder.reset(SystemInstant::from_ticks(7));
     assert!(!state.internal_led_refresh_pending_for_test());
 
     assert!(send(&mut state, &firmware, 42, &packet));
-    assert_eq!(state.idle_ticks, SystemInstant::from_ticks(42));
+    assert_eq!(
+        state.idle_reminder,
+        crate::package::state::IdleReminder::new(SystemInstant::from_ticks(42))
+    );
     assert!(!state.internal_led_refresh_pending_for_test());
     assert_ne!(state.config, crate::config::FloatOutBoyConfig::defaults());
 }
@@ -230,9 +239,12 @@ fn non_reconfigure_tune_commands_preserve_idle_epoch_like_refloat() {
 
     for packet in packets {
         let mut state = new_state();
-        state.idle_ticks = SystemInstant::from_ticks(7);
+        state.idle_reminder.reset(SystemInstant::from_ticks(7));
         assert!(send(&mut state, &firmware, 42, packet));
-        assert_eq!(state.idle_ticks, SystemInstant::from_ticks(7));
+        assert_eq!(
+            state.idle_reminder,
+            crate::package::state::IdleReminder::new(SystemInstant::from_ticks(7))
+        );
     }
 }
 

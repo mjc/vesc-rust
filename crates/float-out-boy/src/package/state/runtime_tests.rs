@@ -33,7 +33,10 @@ fn startup_expires_disengage_epoch_one_minute_like_fixed_refloat() {
         state.disengage_ticks,
         SystemInstant::from_ticks(now.as_ticks().wrapping_sub(600_000))
     );
-    assert_eq!(state.idle_ticks, now);
+    assert_eq!(
+        state.idle_reminder,
+        crate::package::state::IdleReminder::new(now)
+    );
 }
 
 #[test]
@@ -178,7 +181,6 @@ fn main_distinguishes_repeated_frames_from_new_publications_at_the_same_tick() {
     let rate = vescpkg_rs::SampleRate::from_hertz(400.0);
     let pitch = Angle::from_degrees(5.0);
     let frame = ImuToMainTelemetry {
-        published: true,
         pitch,
         imu_filter_frequency: rate,
         ..ImuToMainTelemetry::default()
@@ -362,7 +364,6 @@ fn repeated_imu_frame_cannot_shorten_the_timeout_brake_hold() {
         .configure(Ratio::from_ratio_const(1.0), 1);
     let (shared, mut perms) = super::FloatOutBoyShared::from_state_with_imu_perms_for_test(state);
     let frame = ImuToMainTelemetry {
-        published: true,
         last_sample_ticks: at(10),
         imu_filter_frequency: SampleRate::from_hertz(620.0),
         ..ImuToMainTelemetry::default()

@@ -22,7 +22,7 @@ use vescpkg_rs::{
 struct MergedSnapshot<'a> {
     data: &'a mut RideData,
     details: &'a RideTelemetryDetails,
-    imu: &'a ImuToMainTelemetry,
+    imu: Option<&'a ImuToMainTelemetry>,
 }
 
 struct ReplyScratch {
@@ -41,23 +41,30 @@ impl ReplyScratch {
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn read(&mut self, shared: &FloatOutBoyShared) -> Option<MergedSnapshot<'_>> {
         let (data, details) = shared.ride_telemetry.read_into_uninit(&mut self.ride)?;
-        let imu = shared.imu_to_main.read_into_uninit(&mut self.imu)?;
-        if let Some(sample) = imu.published() {
-            sample.update_attitude(data);
-            sample.update_balance(data, details.balance_reset_epoch);
-        }
+        let imu = shared
+            .imu_to_main
+            .read_into_uninit_checked(&mut self.imu)
+            .ok()?;
+        let imu = imu.map(|imu| {
+            imu.update_ride(data, details.balance_reset_epoch);
+            &*imu
+        });
         Some(MergedSnapshot { data, details, imu })
     }
 }
 
 fn realtime_live_values(
     ride: &RideTelemetryDetails,
-    imu: &ImuToMainTelemetry,
+    imu: Option<&ImuToMainTelemetry>,
 ) -> FloatOutBoyRealtimeLiveValues {
+    let (imu_elapsed, imu_frequency, latency_excess_ms) = match imu {
+        Some(imu) => (imu.imu_elapsed, imu.imu_frequency, imu.latency_excess_ms),
+        None => Default::default(),
+    };
     FloatOutBoyRealtimeLiveValues::new(
-        imu.imu_elapsed,
-        imu.imu_frequency,
-        imu.latency_excess_ms,
+        imu_elapsed,
+        imu_frequency,
+        latency_excess_ms,
         ride.remote_input,
         ride.atr_accel_diff,
         ride.atr_speed_boost,

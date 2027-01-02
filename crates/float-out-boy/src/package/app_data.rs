@@ -205,7 +205,7 @@ fn handle_lcm_poll_packet(
     };
     let level = lcm.poll_level(data, || {
         let mut pitch = data.pitch();
-        shared.with_imu_sample(|sample| pitch = sample.frame().pitch);
+        shared.with_imu_sample(|sample| pitch = sample.pitch);
         pitch
     });
     lcm.encode_poll_reply(data, level, payload, telemetry, reply)

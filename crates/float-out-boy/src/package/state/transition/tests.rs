@@ -108,6 +108,9 @@ fn flywheel_abort_skips_engagement_and_resets_control_only_on_startup() {
         let mut state = crate::package::test_support::board(run, FloatOutBoyMode::Flywheel);
         state.all_data_payloads.duty_cycle = duty;
         state.runtime_board_setpoint = initial;
+        state
+            .flywheel
+            .activate((Angle::from_degrees(80.0), Angle::from_degrees(30.0)));
         state.imu_cfg_ver = SeqlockVersion::INITIAL;
         state.beeper.set_enabled(true);
         let imu = ImuRuntimeSnapshot {
@@ -116,7 +119,7 @@ fn flywheel_abort_skips_engagement_and_resets_control_only_on_startup() {
             roll: Angle::ZERO,
             yaw: Angle::ZERO,
         };
-        let (restore, trigger) = refresh(
+        let (exit, trigger) = refresh(
             &mut state,
             &telemetry,
             &imu,
@@ -124,16 +127,15 @@ fn flywheel_abort_skips_engagement_and_resets_control_only_on_startup() {
             crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
         );
 
-        assert_eq!(restore, Some(super::super::RestoreKind::Flywheel));
+        let exit = exit.expect("flywheel abort returns exit token");
         assert_eq!(trigger, None);
         let output = state.all_data_payloads.ride_state();
         assert_eq!(output.run_state(), Ready);
-        assert_eq!(output.mode(), FloatOutBoyMode::Normal);
+        assert_eq!(output.mode(), FloatOutBoyMode::Flywheel);
         assert_eq!(state.imu_cfg_ver, SeqlockVersion::UNINITIALIZED);
-        assert_eq!(
-            state.beeper.take_level(),
-            Some(crate::beeper::FloatOutBoyBeeperLevel::High)
-        );
+        assert_eq!(state.all_data_payloads.pitch, imu.pitch);
+        assert_eq!(state.all_data_payloads.balance_pitch, imu.pitch);
+        assert_eq!(state.all_data_payloads.roll, imu.roll);
         let (expected_duty, target) = if run == Startup {
             (DutyCycle::default(), imu.pitch)
         } else {
@@ -141,6 +143,14 @@ fn flywheel_abort_skips_engagement_and_resets_control_only_on_startup() {
         };
         assert_eq!(state.all_data_payloads.duty_cycle, expected_duty);
         assert_eq!(state.runtime_board_setpoint, target);
+
+        vescpkg_rs::test_support::with_firmware_effects(|io| {
+            state.complete_flywheel_exit(exit, io, SystemInstant::from_ticks(0));
+        });
+        assert_eq!(
+            state.all_data_payloads.ride_state().mode(),
+            FloatOutBoyMode::Normal
+        );
     }
 }
 

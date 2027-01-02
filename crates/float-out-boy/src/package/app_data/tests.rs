@@ -292,7 +292,9 @@ fn assert_real_lock_context(firmware: &FirmwareTest) {
 fn assert_real_handtest_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert_eq!(state.prepare_handtest_command(true), None);
+    vescpkg_rs::test_support::with_firmware_effects(|io| {
+        state.handle_handtest_command(true, io, vescpkg_rs::SystemInstant::from_ticks(0));
+    });
 
     let _ = dispatch(
         &mut state,
@@ -313,14 +315,11 @@ fn assert_real_handtest_restore_context(firmware: &FirmwareTest) {
 fn assert_real_flywheel_restore_context(firmware: &FirmwareTest) {
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     assert!(state.store_serialized_config(&default_float_out_boy_config_bytes()));
-    assert_eq!(
-        state.prepare_flywheel_request_at(
-            super::FloatOutBoyFlywheelRequest::from_payload([0x81, 90, 50, 30, 20, 1], None)
-                .unwrap(),
-            None
-        ),
-        None
-    );
+    let request =
+        super::FloatOutBoyFlywheelRequest::from_payload([0x81, 90, 50, 30, 20, 1], None).unwrap();
+    firmware.with_effects(|io| {
+        state.handle_flywheel_request(request, io, vescpkg_rs::SystemInstant::from_ticks(0));
+    });
 
     let _ = dispatch(
         &mut state,
