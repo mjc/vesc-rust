@@ -7,12 +7,14 @@ use crate::common::default_crate_path;
 
 struct SeqlockAttrs {
     crate_path: Path,
+    inline: bool,
 }
 
 impl Default for SeqlockAttrs {
     fn default() -> Self {
         Self {
             crate_path: default_crate_path(),
+            inline: false,
         }
     }
 }
@@ -26,7 +28,13 @@ fn parse_container_attrs(input: &DeriveInput) -> Result<SeqlockAttrs> {
             continue;
         }
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("crate") {
+            if meta.path.is_ident("inline") {
+                if attrs.inline {
+                    return Err(meta.error("duplicate inline attribute"));
+                }
+                attrs.inline = true;
+                Ok(())
+            } else if meta.path.is_ident("crate") {
                 if seen_crate {
                     return Err(meta.error("duplicate `crate` attribute"));
                 }
@@ -35,7 +43,9 @@ fn parse_container_attrs(input: &DeriveInput) -> Result<SeqlockAttrs> {
                 attrs.crate_path = value.parse::<Path>()?;
                 Ok(())
             } else {
-                Err(meta.error("unsupported `#[seqlock(...)]` attribute; expected `crate = ...`"))
+                Err(meta.error(
+                    "unsupported `#[seqlock(...)]` attribute; expected `crate = ...` or `inline`",
+                ))
             }
         })?;
     }
@@ -407,7 +417,9 @@ fn expand_struct(
     let field_generics = add_trait_bounds(&input.generics, crate_path, "SeqlockField");
     let (impl_generics, ty_generics, where_clause) = field_generics.split_for_impl();
 
-    let inline_attr = if field_specs.len() >= 4 {
+    let inline_attr = if attrs.inline {
+        quote!(#[cfg_attr(target_arch = "arm", inline(always))])
+    } else if field_specs.len() >= 4 {
         quote!(#[cfg_attr(target_arch = "arm", inline(never))])
     } else {
         quote!(#[inline])
@@ -465,96 +477,171 @@ fn expand_struct(
     Ok(field_impl)
 }
 
-fn expand_enum(
-    input: &DeriveInput,
-    data_enum: &syn::DataEnum,
-    attrs: &SeqlockAttrs,
-) -> Result<TokenStream> {
-    if data_enum.variants.is_empty() {
-        return Err(syn::Error::new(
-            input.ident.span(),
-            "`#[derive(SeqlockField)]` does not support uninhabited enums with zero variants",
-        ));
-    }
-    if data_enum.variants.len() > 256 {
-        return Err(syn::Error::new(
-            input.ident.span(),
-            "`#[derive(SeqlockField)]` supports unit-only enums with at most 256 variants",
-        ));
-    }
-
+fn enum_payloads<'a>(
+    data_enum: &'a syn::DataEnum,
+    crate_path: &Path,
+    generics: &mut syn::Generics,
+) -> Result<Vec<&'a syn::Type>> {
+    let mut payloads = Vec::new();
     for variant in &data_enum.variants {
         for attr in &variant.attrs {
             if attr.path().is_ident("seqlock") {
                 return Err(syn::Error::new(
                     attr.span(),
-                    "`#[seqlock(...)]` is not supported on enum variants",
+                    "unsupported seqlock variant attribute",
                 ));
             }
         }
-        if !matches!(variant.fields, Fields::Unit) {
-            return Err(syn::Error::new(
-                variant.span(),
-                "`#[derive(SeqlockField)]` only supports unit-only (C-like) enums",
-            ));
+        match &variant.fields {
+            Fields::Unit => {}
+            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let field = &fields.unnamed[0];
+                if parse_field_attrs(field)?.is_some() {
+                    return Err(syn::Error::new(
+                        field.span(),
+                        "use via on a payload struct field",
+                    ));
+                }
+                let ty = &field.ty;
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .push(syn::parse_quote!(
+                        #ty: #crate_path::SeqlockField + ::core::default::Default
+                    ));
+                payloads.push(ty);
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    variant.span(),
+                    "use a unit variant or one tuple payload",
+                ));
+            }
         }
     }
 
+    Ok(payloads)
+}
+
+fn expand_enum(
+    input: &DeriveInput,
+    data_enum: &syn::DataEnum,
+    attrs: &SeqlockAttrs,
+) -> Result<TokenStream> {
     let name = &input.ident;
     let crate_path = &attrs.crate_path;
-    let variants: Vec<&Ident> = data_enum.variants.iter().map(|v| &v.ident).collect();
-    let first_variant = variants.first().ok_or_else(|| {
-        syn::Error::new(input.ident.span(), "enum must have at least one variant")
-    })?;
-
-    let mut encode_arms = Vec::with_capacity(variants.len());
-    let mut decode_arms = Vec::with_capacity(variants.len());
-    for (idx, variant) in variants.iter().enumerate() {
-        let tag = u8::try_from(idx).map_err(|_| {
-            syn::Error::new(
-                variant.span(),
-                "`#[derive(SeqlockField)]` supports at most 256 enum variants",
-            )
-        })?;
-        encode_arms.push(quote!(Self::#variant => #tag));
-        if idx > 0 {
-            decode_arms.push(quote!(#tag => Self::#variant));
-        }
+    let Some(first) = data_enum.variants.first() else {
+        return Err(syn::Error::new(
+            name.span(),
+            "SeqlockField requires at least one variant",
+        ));
+    };
+    if !matches!(first.fields, Fields::Unit) {
+        return Err(syn::Error::new(
+            first.span(),
+            "the first variant must be a unit variant for invalid tags",
+        ));
     }
 
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    let field_impl = quote! {
+    let mut generics = input.generics.clone();
+    let payloads = enum_payloads(data_enum, crate_path, &mut generics)?;
+    let mut slots = Vec::new();
+    let (storage, init, tag_slot) = if payloads.is_empty() {
+        (
+            quote!(::core::sync::atomic::AtomicU8),
+            quote!(::core::sync::atomic::AtomicU8::new(0)),
+            quote!(storage),
+        )
+    } else {
+        let (ty, init) = payload_tree(&payloads, crate_path, quote!(storage.second), &mut slots);
+        (
+            quote!(#crate_path::SeqlockPair<::core::sync::atomic::AtomicU8, #ty>),
+            quote!(#crate_path::SeqlockPair { first: ::core::sync::atomic::AtomicU8::new(0), second: #init }),
+            quote!(storage.first),
+        )
+    };
+    let mut slots = payloads.into_iter().zip(slots);
+    let mut stores = Vec::new();
+    let mut loads = Vec::new();
+    for (index, variant) in data_enum.variants.iter().enumerate() {
+        let tag = u8::try_from(index).map_err(|_| {
+            syn::Error::new(
+                variant.span(),
+                "SeqlockField supports at most 256 enum variants",
+            )
+        })?;
+        let id = &variant.ident;
+        if matches!(variant.fields, Fields::Unnamed(_)) {
+            let (ty, slot) = slots.next().expect("one storage slot per payload");
+            stores.push(quote!(Self::#id(payload) => {
+                <#ty as #crate_path::SeqlockField>::store_relaxed(&#slot, payload);
+                #tag
+            }));
+            loads.push(
+                quote!(#tag => Self::#id(<#ty as #crate_path::SeqlockField>::load_relaxed(&#slot))),
+            );
+        } else {
+            stores.push(quote!(Self::#id => #tag));
+            if index != 0 {
+                loads.push(quote!(#tag => Self::#id));
+            }
+        }
+    }
+    let fallback = &first.ident;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    Ok(quote! {
         impl #impl_generics #crate_path::SeqlockField for #name #ty_generics #where_clause {
-            type Storage = ::core::sync::atomic::AtomicU8;
+            type Storage = #storage;
 
             #[inline]
             fn new_storage(initial: &Self) -> Self::Storage {
-                let tag = match *initial {
-                    #(#encode_arms,)*
-                };
-                ::core::sync::atomic::AtomicU8::new(tag)
+                let storage = #init;
+                <Self as #crate_path::SeqlockField>::store_relaxed(&storage, initial);
+                storage
             }
 
             #[inline]
             fn store_relaxed(storage: &Self::Storage, value: &Self) {
-                let tag = match *value {
-                    #(#encode_arms,)*
-                };
-                storage.store(tag, ::core::sync::atomic::Ordering::Relaxed);
+                let tag = match value { #(#stores,)* };
+                #tag_slot.store(tag, ::core::sync::atomic::Ordering::Relaxed);
             }
 
             #[inline]
             fn load_relaxed(storage: &Self::Storage) -> Self {
-                match storage.load(::core::sync::atomic::Ordering::Relaxed) {
-                    #(#decode_arms,)*
-                    _ => Self::#first_variant,
+                match #tag_slot.load(::core::sync::atomic::Ordering::Relaxed) {
+                    #(#loads,)*
+                    _ => Self::#fallback,
                 }
             }
         }
-    };
+    })
+}
 
-    Ok(field_impl)
+// Separate, initialized atomic slots keep all reads valid even while a writer
+// changes variants. The enclosing seqlock rejects overlapping snapshots.
+fn payload_tree(
+    types: &[&syn::Type],
+    path: &Path,
+    slot: TokenStream,
+    slots: &mut Vec<TokenStream>,
+) -> (TokenStream, TokenStream) {
+    if types.is_empty() {
+        return (quote!(()), quote!(()));
+    }
+    if let [ty] = types {
+        slots.push(slot);
+        return (
+            quote!(<#ty as #path::SeqlockField>::Storage),
+            quote!(<#ty as #path::SeqlockField>::new_storage(&::core::default::Default::default())),
+        );
+    }
+    let (left, right) = types.split_at(types.len() / 2);
+    let (a, first) = payload_tree(left, path, quote!(#slot.first), slots);
+    let (b, second) = payload_tree(right, path, quote!(#slot.second), slots);
+    (
+        quote!(#path::SeqlockPair<#a, #b>),
+        quote!(#path::SeqlockPair { first: #first, second: #second }),
+    )
 }
 
 pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
@@ -562,6 +649,10 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
 
     match &input.data {
         Data::Struct(data_struct) => expand_struct(input, &data_struct.fields, &attrs),
+        Data::Enum(_) if attrs.inline => Err(syn::Error::new(
+            input.ident.span(),
+            "seqlock inline applies only to structs",
+        )),
         Data::Enum(data_enum) => expand_enum(input, data_enum, &attrs),
         Data::Union(data_union) => Err(syn::Error::new(
             data_union.union_token.span(),
@@ -573,6 +664,41 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enum_requires_a_unit_fallback_and_single_field_payloads() {
+        for input in [
+            syn::parse_quote!(
+                enum Empty {}
+            ),
+            syn::parse_quote!(
+                enum NoFallback {
+                    First(u32),
+                    Second,
+                }
+            ),
+            syn::parse_quote!(
+                enum Multiple {
+                    First,
+                    Second(u32, u8),
+                }
+            ),
+            syn::parse_quote!(
+                enum Named {
+                    First,
+                    Second { value: u16 },
+                }
+            ),
+            syn::parse_quote!(
+                enum Attr {
+                    First,
+                    Second(#[seqlock(via = u8, encode = enc, decode = dec)] u8),
+                }
+            ),
+        ] {
+            assert!(expand(&input).is_err());
+        }
+    }
 
     #[test]
     fn named_struct_generates_in_place_load_relaxed_into_without_unsafe() {

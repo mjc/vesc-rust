@@ -101,12 +101,16 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
 }
 
 /// Derive a safe, zero-`unsafe`, field-atomic `vescpkg_rs::SeqlockField`
-/// implementation for structs and unit-only enums.
+/// implementation for structs and enums.
+///
+/// The first variant must be a unit variant. Later variants can also carry a
+/// single tuple field implementing `SeqlockField + Default`. Each payload has
+/// its own atomic storage. Reads and writes touch only the selected payload.
 ///
 /// Each leaf field is stored in its own real atomic (`AtomicU8`, `AtomicU16`,
 /// `AtomicU32`, etc.) and accessed with `Ordering::Relaxed` inside the
 /// seqlock's Release/Acquire sequence window. Padding bytes are never touched,
-/// and unit-only enums safely decode any torn byte to their first variant
+/// and enums safely decode an unknown tag to their first variant
 /// (which `Seqlock` discards when the sequence number changes).
 ///
 /// For zero-stack-staging in-place initialization, use
@@ -114,6 +118,7 @@ pub fn derive_vesc_config(input: TokenStream) -> TokenStream {
 /// all leaf storages implement `ZeroableSeqlockStorage`.
 ///
 /// # Container attributes (`#[seqlock(...)]`)
+/// - `inline`: let ARM inline a struct's loads and stores into its sole caller.
 /// - `crate = path`: override the `vescpkg_rs` crate path (defaults to `::vescpkg_rs`).
 ///
 /// # Field attributes (`#[seqlock(...)]`, structs only)
