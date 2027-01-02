@@ -42,11 +42,12 @@ pub(in crate::package) enum ConfigPersistenceOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveOrigin {
-    /// Queued by a settings update or retried after failure; restores take
-    /// priority and writes migrate legacy firmware IMU settings.
+    /// Restores take priority over pending settings updates and retries.
+    /// These writes also migrate legacy firmware IMU settings.
     Deferred,
-    /// Queued by `MainCommand::CfgSave` on the current tick; if parked, commits
-    /// before a same-tick restore or lock and skips IMU migration.
+    /// A parked `CfgSave` writes before a same-tick settings restore and skips
+    /// IMU migration. A same-tick lock instead folds this snapshot into its
+    /// own deferred write.
     Command,
 }
 
