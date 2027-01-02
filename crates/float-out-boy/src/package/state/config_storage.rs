@@ -41,22 +41,33 @@ pub(in crate::package) enum ConfigPersistenceOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveOrigin {
+    /// Queued by a settings update or retried after failure; restores take
+    /// priority and writes migrate legacy firmware IMU settings.
+    Deferred,
+    /// Queued by `MainCommand::CfgSave` on the current tick; if parked, commits
+    /// before a same-tick restore or lock and skips IMU migration.
+    Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveState {
     Empty,
-    Ready,
+    Ready(SaveOrigin),
     RetryAfterRide,
 }
 
-/// A queued image and permission to write it, consumed together.
+/// A queued image, policy, and permission to write it, consumed together.
 struct ParkedSave<'a> {
     image: &'a [u8; FLOAT_OUT_BOY_CONFIG_LEN],
     proof: ParkedConfigProof,
+    origin: SaveOrigin,
 }
 
 impl ParkedSave<'_> {
-    fn write(self, io: &FirmwareEffects, migrate_imu: bool) -> bool {
+    fn write(self, io: &FirmwareEffects) -> bool {
         let stored = store_persisted_config(io, self.image, self.proof);
-        if migrate_imu {
+        if self.origin == SaveOrigin::Deferred {
             migrate_legacy_firmware_imu_settings(io);
         }
         stored
@@ -88,7 +99,7 @@ impl ParkedConfigPersistence {
 
     pub(super) fn retry_failed(&mut self) {
         if self.state == SaveState::RetryAfterRide {
-            self.state = SaveState::Ready;
+            self.state = SaveState::Ready(SaveOrigin::Deferred);
         }
     }
 
@@ -97,11 +108,12 @@ impl ParkedConfigPersistence {
     }
 
     /// Borrow this image for one synchronous write, consuming the parking proof.
-    fn claim_save(&mut self, proof: ParkedConfigProof) -> ParkedSave<'_> {
+    fn claim_save(&mut self, proof: ParkedConfigProof, origin: SaveOrigin) -> ParkedSave<'_> {
         self.state = SaveState::Empty;
         ParkedSave {
             image: &self.save,
             proof,
+            origin,
         }
     }
 
@@ -111,7 +123,7 @@ impl ParkedConfigPersistence {
 
     #[cfg(test)]
     pub(super) fn save_ready(&self) -> bool {
-        self.state == SaveState::Ready
+        matches!(self.state, SaveState::Ready(_))
     }
 }
 
@@ -367,7 +379,7 @@ impl FloatOutBoyPackageState {
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
-    pub(in crate::package) fn request_active_config_persistence(&mut self) {
+    fn store_active_config_snapshot(&mut self, origin: SaveOrigin) {
         if self.active_config_publish != ConfigPublication::FromSave {
             self.config
                 .encode_into_bytes(&mut self.parked_persistence.save);
@@ -375,7 +387,15 @@ impl FloatOutBoyPackageState {
         if self.active_config_publish == ConfigPublication::Encode {
             self.active_config_publish = ConfigPublication::FromSave;
         }
-        self.parked_persistence.state = SaveState::Ready;
+        self.parked_persistence.state = SaveState::Ready(origin);
+    }
+
+    pub(in crate::package) fn request_active_config_persistence(&mut self) {
+        self.store_active_config_snapshot(SaveOrigin::Deferred);
+    }
+
+    pub(in crate::package) fn request_cfg_save(&mut self) {
+        self.store_active_config_snapshot(SaveOrigin::Command);
     }
 
     pub(in crate::package) fn queue_config_restore(&mut self) {
@@ -437,11 +457,15 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         should_terminate: bool,
     ) -> Option<ParkedSave<'_>> {
-        let SaveState::Ready = self.parked_persistence.state else {
-            return None;
-        };
-        let proof = self.prove_parked_for_config(now, should_terminate)?;
-        Some(self.parked_persistence.claim_save(proof))
+        match self.parked_persistence.state {
+            SaveState::Empty | SaveState::RetryAfterRide => None,
+            SaveState::Ready(origin) => {
+                // Only a command committed on this tick skips IMU migration.
+                self.parked_persistence.state = SaveState::Ready(SaveOrigin::Deferred);
+                let proof = self.prove_parked_for_config(now, should_terminate)?;
+                Some(self.parked_persistence.claim_save(proof, origin))
+            }
+        }
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -474,13 +498,12 @@ impl FloatOutBoyPackageState {
         &mut self,
         io: &FirmwareEffects,
         now: SystemInstant,
-        migrate_imu: bool,
         should_terminate: bool,
     ) -> ConfigPersistenceOutcome {
         let Some(save) = self.take_parked_save(now, should_terminate) else {
             return ConfigPersistenceOutcome::Idle;
         };
-        let stored = save.write(io, migrate_imu);
+        let stored = save.write(io);
         self.finish_parked_config_persistence(stored, now);
         ConfigPersistenceOutcome::Attempted
     }
@@ -514,25 +537,30 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) -> Option<ParkedConfigProof> {
         let mut config = FloatOutBoyConfig::ZEROED;
-        let outcome = load_persisted_config_into(io, &mut config);
-        // `Settings` and `Lock` must never clobber live config or EEPROM with
-        // defaults on read failure or blank/invalid EEPROM.
-        if outcome != FloatOutBoyConfigLoadOutcome::Persisted {
+        // A same-tick lock must use the snapshot from CfgSave. Reading EEPROM
+        // here would resurrect the settings that preceded the save.
+        if let EligibleRestore::Lock { .. } = kind
+            && self.parked_persistence.state == SaveState::Ready(SaveOrigin::Command)
+        {
+            config.parse_into_staging(self.parked_persistence.saved_image())?;
+        } else if load_persisted_config_into(io, &mut config)
+            != FloatOutBoyConfigLoadOutcome::Persisted
+        {
+            // A failed read must never replace live settings with defaults.
             return None;
         }
+        if let EligibleRestore::Lock { disabled, .. } = kind {
+            config.set_disabled(disabled);
+        }
+        self.begin_restore_persisted_config(&config, FloatOutBoyConfigLoadOutcome::Persisted, now);
         match kind {
-            EligibleRestore::Lock { disabled, proof } => {
-                config.set_disabled(disabled);
-                self.begin_restore_persisted_config(&config, outcome, now);
-                return Some(proof);
-            }
+            EligibleRestore::Lock { proof, .. } => Some(proof),
             EligibleRestore::Settings => {
-                self.begin_restore_persisted_config(&config, outcome, now);
+                migrate_legacy_firmware_imu_settings(io);
+                self.alert_after_configure();
+                None
             }
         }
-        migrate_legacy_firmware_imu_settings(io);
-        self.alert_after_configure();
-        None
     }
 
     #[cfg_attr(target_arch = "arm", inline(never))]
@@ -549,24 +577,37 @@ impl FloatOutBoyPackageState {
         self.alert_after_configure();
     }
 
-    pub(in crate::package) fn execute_pending_config_restore(
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    pub(in crate::package) fn execute_pending_persistence(
         &mut self,
         io: &FirmwareEffects,
         now: SystemInstant,
         should_terminate: bool,
     ) -> ConfigPersistenceOutcome {
-        let proof = self
-            .take_eligible_config_restore(now, should_terminate)
-            .and_then(|kind| self.load_and_apply_config_restore(io, kind, now));
-        proof.map_or(ConfigPersistenceOutcome::Idle, |proof| {
-            // A lock writes the just-restored image using the pre-restore parking proof.
-            self.request_active_config_persistence();
-            let save = self.parked_persistence.claim_save(proof);
-            let stored = save.write(io, true);
-            self.finish_parked_config_persistence(stored, now);
-            self.alert_after_configure();
-            ConfigPersistenceOutcome::Attempted
-        })
+        let restore = self.take_eligible_config_restore(now, should_terminate);
+        // Restore reads the image just saved. Older deferred saves instead
+        // yield to the requested restore, unless that read fails.
+        if let Some(EligibleRestore::Settings) = restore
+            && self.parked_persistence.state == SaveState::Ready(SaveOrigin::Command)
+        {
+            let outcome = self.flush_parked_config_persistence(io, now, should_terminate);
+            let _ = self.load_and_apply_config_restore(io, EligibleRestore::Settings, now);
+            return outcome;
+        }
+        match restore.and_then(|kind| self.load_and_apply_config_restore(io, kind, now)) {
+            Some(proof) => {
+                // Lock uses the parking decision made before disabling the board.
+                self.request_active_config_persistence();
+                let save = self
+                    .parked_persistence
+                    .claim_save(proof, SaveOrigin::Deferred);
+                let stored = save.write(io);
+                self.finish_parked_config_persistence(stored, now);
+                self.alert_after_configure();
+                ConfigPersistenceOutcome::Attempted
+            }
+            None => self.flush_parked_config_persistence(io, now, should_terminate),
+        }
     }
 
     #[cfg(test)]

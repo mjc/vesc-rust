@@ -167,8 +167,7 @@ fn persist_deferred_config_for_test(
     firmware: &FirmwareTest,
     now: SystemInstant,
 ) -> bool {
-    firmware
-        .with_effects(|effects| state.flush_parked_config_persistence(effects, now, true, false))
+    firmware.with_effects(|effects| state.flush_parked_config_persistence(effects, now, false))
         == super::ConfigPersistenceOutcome::Attempted
 }
 
@@ -603,7 +602,7 @@ fn single_owner_queued_restore_runs_synchronously_on_main() {
     state.queue_config_restore();
     firmware.with_effects(|effects| {
         assert_eq!(
-            state.execute_pending_config_restore(effects, now, false),
+            state.execute_pending_persistence(effects, now, false),
             super::ConfigPersistenceOutcome::Idle
         );
     });
@@ -1536,7 +1535,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     // Immediate post-disengage keeps Lock queued without writing flash.
     let too_soon = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ);
     let wrote = firmware
-        .with_effects(|effects| state.execute_pending_config_restore(effects, too_soon, false));
+        .with_effects(|effects| state.execute_pending_persistence(effects, too_soon, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(firmware.eeprom_write_count(), writes_before);
     assert_eq!(state.pending_restores(), (Some(true), false));
@@ -1545,7 +1544,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     let in_brake_cooldown =
         SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 20);
     let wrote = firmware.with_effects(|effects| {
-        state.execute_pending_config_restore(effects, in_brake_cooldown, false)
+        state.execute_pending_persistence(effects, in_brake_cooldown, false)
     });
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(firmware.eeprom_write_count(), writes_before);
@@ -1554,7 +1553,7 @@ fn lock_stays_queued_until_parked_then_executes_once_safe() {
     // Once parked (> 1.1 s after disengage and brake timer), Lock runs and writes flash.
     let parked_now = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ + SYSTEM_TICK_RATE_HZ / 10 + 1);
     let wrote = firmware
-        .with_effects(|effects| state.execute_pending_config_restore(effects, parked_now, false));
+        .with_effects(|effects| state.execute_pending_persistence(effects, parked_now, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Attempted);
     assert!(firmware.eeprom_write_count() > writes_before);
     assert_eq!(state.pending_restores(), (None, false));
@@ -1582,7 +1581,7 @@ fn cfg_restore_while_running_is_deferred_until_disengaged() {
 
     state.queue_config_restore();
     let wrote =
-        firmware.with_effects(|effects| state.execute_pending_config_restore(effects, now, false));
+        firmware.with_effects(|effects| state.execute_pending_persistence(effects, now, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(state.active_config_image(), active);
     assert_eq!(state.pending_restores(), (None, true));
@@ -1592,10 +1591,194 @@ fn cfg_restore_while_running_is_deferred_until_disengaged() {
         FloatOutBoyMode::Normal,
     );
     let wrote =
-        firmware.with_effects(|effects| state.execute_pending_config_restore(effects, now, false));
+        firmware.with_effects(|effects| state.execute_pending_persistence(effects, now, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(state.active_config_image(), saved);
     assert_eq!(state.pending_restores(), (None, false));
+}
+
+fn config_with_pitch_tolerance(
+    base: &FloatOutBoyConfigImage,
+    degrees: f32,
+) -> FloatOutBoyConfigImage {
+    let mut image = *base;
+    assert!(image.editor().set(
+        crate::config::FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(degrees)
+    ));
+    image
+}
+
+fn execute_persistence(
+    state: &mut FloatOutBoyPackageState,
+    firmware: &FirmwareTest,
+    now: SystemInstant,
+    should_terminate: bool,
+) -> super::ConfigPersistenceOutcome {
+    firmware
+        .with_effects(|effects| state.execute_pending_persistence(effects, now, should_terminate))
+}
+
+#[test]
+fn terminated_cfg_save_defers_and_migrates_when_flushed_later() {
+    let firmware = FirmwareTest::new();
+    set_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
+    firmware.clear_settings_write_observations();
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, started, started);
+    let saved = config_with_pitch_tolerance(&state.active_config_image(), 7.5);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&saved));
+
+    let writes_before = firmware.eeprom_write_count();
+    state.request_cfg_save();
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, true),
+        super::ConfigPersistenceOutcome::Idle
+    );
+    assert_eq!(firmware.eeprom_write_count(), writes_before);
+    assert_live_setting_write_counts(&firmware, 0);
+
+    // Once termination clears, the demoted save writes and migrates IMU settings.
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Attempted
+    );
+    assert_eq!(firmware.eeprom_write_count() - writes_before, 81);
+    assert_live_setting_write_counts(&firmware, 3);
+    assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
+}
+
+#[test]
+fn deferred_cfg_save_yields_to_later_restore() {
+    let firmware = FirmwareTest::new();
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let old = FloatOutBoyConfigImage::defaults();
+    assert!(firmware.with_effects(|effects| super::store_persisted_config(effects, &old)));
+    let writes_before = firmware.eeprom_write_count();
+
+    let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, started, started);
+    let dirty = config_with_pitch_tolerance(&old, 9.0);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&dirty));
+
+    state.request_cfg_save();
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, true),
+        super::ConfigPersistenceOutcome::Idle
+    );
+    state.queue_config_restore();
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Idle
+    );
+    assert_eq!(firmware.eeprom_write_count(), writes_before);
+    assert_eq!(state.active_config_image(), old);
+    assert!(state.take_ready_config_persistence(parked).is_none());
+}
+
+#[test]
+fn failed_immediate_cfg_save_skips_migration_until_next_ride_retry() {
+    let firmware = FirmwareTest::new();
+    set_firmware_imu_settings(&firmware, 2.0, 0.25, 0.8);
+    firmware.clear_settings_write_observations();
+    firmware.fail_eeprom_write_after(0);
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, started, started);
+    let pending = config_with_pitch_tolerance(&FloatOutBoyConfigImage::defaults(), 7.0);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&pending));
+
+    state.request_cfg_save();
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Attempted
+    );
+    assert_live_setting_write_counts(&firmware, 0);
+    let writes_after_failure = firmware.eeprom_write_count();
+
+    // Volatile edit after failure does not alter the retried snapshot.
+    state.replace_active_config(&FloatOutBoyConfig::defaults());
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Idle
+    );
+    assert_eq!(firmware.eeprom_write_count(), writes_after_failure);
+    assert_live_setting_write_counts(&firmware, 0);
+
+    let rode_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 10);
+    state.all_data_payloads = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Running,
+        FloatOutBoyMode::Normal,
+    );
+    state.refresh_running_epochs(rode_at);
+    state.all_data_payloads = sample_all_data_payloads_with_ride_state(
+        FloatOutBoyRunState::Ready,
+        FloatOutBoyMode::Normal,
+    );
+    state.make_parked_for_test(rode_at);
+    state.set_disengage_and_brake_ticks_for_test(rode_at, rode_at);
+    let retry_at = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 12);
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, retry_at, false),
+        super::ConfigPersistenceOutcome::Attempted
+    );
+    assert_live_setting_write_counts(&firmware, 3);
+    assert_firmware_imu_settings(&firmware, 0.2, 0.0, 0.1);
+    let persisted = firmware
+        .with_effects(|effects| effects.eeprom().read_image::<FLOAT_OUT_BOY_EEPROM_LEN>())
+        .unwrap();
+    assert_eq!(&persisted[..pending.as_bytes().len()], pending.as_bytes());
+}
+
+#[test]
+fn save_and_lock_keep_the_locked_snapshot_for_retry_on_write_failure() {
+    let firmware = FirmwareTest::new();
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, started, started);
+    let mut expected = config_with_pitch_tolerance(&state.active_config_image(), 7.5);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&expected));
+    state.request_cfg_save();
+    state.replace_active_config(&FloatOutBoyConfig::defaults());
+    state.queue_config_lock(true);
+    firmware.fail_eeprom_write_after(0);
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Attempted
+    );
+    assert!(expected.editor().set(
+        crate::config::FloatOutBoyMetadataConfig::DISABLED_FIELD,
+        true
+    ));
+    assert_eq!(state.active_config_image(), expected);
+    assert_eq!(state.parked_persistence.saved_image(), expected.as_bytes());
+    assert!(state.take_ready_config_persistence(parked).is_none());
+    state.parked_persistence.retry_failed();
+    assert_eq!(state.take_ready_config_persistence(parked), Some(expected));
+}
+
+#[test]
+fn failed_command_save_before_restore_is_superseded_by_old_eeprom() {
+    let firmware = FirmwareTest::new();
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let old = FloatOutBoyConfigImage::defaults();
+    assert!(firmware.with_effects(|effects| super::store_persisted_config(effects, &old)));
+    let dirty = config_with_pitch_tolerance(&old, 9.0);
+    let mut state = parked_state_for_test(FloatOutBoyRunState::Ready, started, started);
+    state.replace_active_config(&FloatOutBoyConfig::from_image(&dirty));
+
+    firmware.fail_eeprom_write_after(0);
+    state.request_cfg_save();
+    state.queue_config_restore();
+    assert_eq!(
+        execute_persistence(&mut state, &firmware, parked, false),
+        super::ConfigPersistenceOutcome::Attempted
+    );
+    assert_eq!(state.active_config_image(), old);
+    assert_eq!(state.pending_restores(), (None, false));
+    assert!(state.take_ready_config_persistence(parked).is_none());
 }
 
 #[test]
@@ -1640,9 +1823,8 @@ fn runtime_restore_and_lock_abort_on_read_failure_or_invalid_image() {
             } else {
                 state.queue_config_restore();
             }
-            let wrote = firmware.with_effects(|effects| {
-                state.execute_pending_config_restore(effects, parked, false)
-            });
+            let wrote = firmware
+                .with_effects(|effects| state.execute_pending_persistence(effects, parked, false));
             assert_eq!(
                 wrote,
                 super::ConfigPersistenceOutcome::Idle,
@@ -1705,7 +1887,7 @@ fn queued_lock_blocks_other_restore_until_parked_without_requeueing() {
     // leaves both entries queued without executing Settings.
     let unparked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ);
     let wrote = firmware
-        .with_effects(|effects| state.execute_pending_config_restore(effects, unparked, false));
+        .with_effects(|effects| state.execute_pending_persistence(effects, unparked, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(firmware.eeprom_write_count(), writes_before);
     assert_eq!(state.active_config_image(), active);
@@ -1713,8 +1895,8 @@ fn queued_lock_blocks_other_restore_until_parked_without_requeueing() {
 
     // Once parked, Lock executes first and leaves Settings queued.
     let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
-    let wrote = firmware
-        .with_effects(|effects| state.execute_pending_config_restore(effects, parked, false));
+    let wrote =
+        firmware.with_effects(|effects| state.execute_pending_persistence(effects, parked, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Attempted);
     assert!(firmware.eeprom_write_count() > writes_before);
     assert!(state.config.metadata().disabled());
@@ -1726,8 +1908,8 @@ fn queued_lock_blocks_other_restore_until_parked_without_requeueing() {
         true
     ));
     state.replace_active_config(&FloatOutBoyConfig::from_image(&active));
-    let wrote = firmware
-        .with_effects(|effects| state.execute_pending_config_restore(effects, parked, false));
+    let wrote =
+        firmware.with_effects(|effects| state.execute_pending_persistence(effects, parked, false));
     assert_eq!(wrote, super::ConfigPersistenceOutcome::Idle);
     assert_eq!(state.active_config_image(), locked);
     assert_eq!(state.pending_restores(), (None, false));
@@ -1745,7 +1927,7 @@ fn ordinary_restore_cannot_replace_temporary_mode_settings() {
         let temporary = state.serialized_config();
         assert_ne!(&temporary, saved.as_bytes());
         state.queue_config_restore();
-        firmware.with_effects(|io| state.execute_pending_config_restore(io, now, false));
+        firmware.with_effects(|io| state.execute_pending_persistence(io, now, false));
         assert_eq!(state.serialized_config(), temporary);
         assert_eq!(state.pending_restores(), (None, true));
     }

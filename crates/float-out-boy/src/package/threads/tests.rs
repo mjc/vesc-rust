@@ -1,6 +1,5 @@
 use super::super::state::FloatOutBoyPackageState;
 use super::main_inputs::drain_main_inputs;
-use super::main_worker::execute_pending_persistence;
 use crate::beeper::FloatOutBoyBeeperAlert;
 use crate::package::test_support::{
     FloatOutBoyFirmwareTestExt, FloatOutBoyPackageTestExt, balance_filter_with_pitch, board,
@@ -23,16 +22,15 @@ pub(in crate::package) fn drain_main_inputs_only_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(
+        drain_main_inputs(
             shared,
             &mut seed.tx.rx,
             &mut seed.test_tune_order,
             state,
             io,
             now,
-            should_terminate,
         );
-        let _ = execute_pending_persistence(state, io, now, should_terminate);
+        let _ = state.execute_pending_persistence(io, now, should_terminate);
     });
 }
 
@@ -44,16 +42,15 @@ pub(in crate::package) fn flush_main_inputs_for_test(
 ) {
     let should_terminate = io.firmware().threads().should_terminate();
     let _ = shared.main_state.with_mut(&mut seed.main_state, |state| {
-        let _ = drain_main_inputs(
+        drain_main_inputs(
             shared,
             &mut seed.tx.rx,
             &mut seed.test_tune_order,
             state,
             io,
             now,
-            should_terminate,
         );
-        let _ = execute_pending_persistence(state, io, now, should_terminate);
+        let _ = state.execute_pending_persistence(io, now, should_terminate);
         shared.publish_initial(state, &mut seed.tx);
         shared.publish_main_to_aux(state, &mut seed.tx.tx);
     });
@@ -1565,14 +1562,13 @@ fn aux_motor_snapshot_coalesces_even_when_event_queue_is_full() {
     shared
         .main_state
         .with_mut(&mut tokens.main_seed.main_state, |state| {
-            let _ = drain_main_inputs(
+            drain_main_inputs(
                 &shared,
                 &mut tokens.main_seed.tx.rx,
                 &mut tokens.main_seed.test_tune_order,
                 state,
                 &io,
                 SystemInstant::default(),
-                false,
             );
             assert_eq!(
                 state.motor_config.battery_cell_count,
@@ -1651,9 +1647,12 @@ fn execute_pending_persistence_falls_through_to_save_after_failed_restore() {
     state.commit_custom_config(&FloatOutBoyConfig::from_image(&pending), started);
     state.queue_config_restore();
 
-    let wrote = firmware
-        .with_effects(|effects| execute_pending_persistence(&mut state, effects, parked, false));
-    assert!(wrote);
+    let wrote =
+        firmware.with_effects(|effects| state.execute_pending_persistence(effects, parked, false));
+    assert_eq!(
+        wrote,
+        crate::package::state::ConfigPersistenceOutcome::Attempted
+    );
     assert_eq!(state.pending_restores(), (None, false));
     assert!(firmware.eeprom_write_count() > writes_before);
 }

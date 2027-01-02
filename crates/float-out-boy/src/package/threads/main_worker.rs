@@ -41,22 +41,6 @@ impl BeeperOutput {
 }
 
 #[cfg_attr(target_arch = "arm", inline(never))]
-pub(super) fn execute_pending_persistence(
-    state: &mut FloatOutBoyPackageState,
-    io: &FirmwareEffects,
-    now: SystemInstant,
-    should_terminate: bool,
-) -> bool {
-    if state.execute_pending_config_restore(io, now, should_terminate)
-        == ConfigPersistenceOutcome::Attempted
-    {
-        return true;
-    }
-    state.flush_parked_config_persistence(io, now, true, should_terminate)
-        == ConfigPersistenceOutcome::Attempted
-}
-
-#[cfg_attr(target_arch = "arm", inline(never))]
 pub(super) fn maybe_store_odometer_backup(
     state: &FloatOutBoyPackageState,
     io: &mut FirmwareEffects,
@@ -272,14 +256,13 @@ impl FloatOutBoyMainWorker {
             shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();
             let should_terminate = firmware.threads().should_terminate();
-            let wrote_in_drain = drain_main_inputs(
+            drain_main_inputs(
                 shared,
                 self.publisher.receiver(),
                 &mut self.tune_order,
                 state,
                 io,
                 drain_now,
-                should_terminate,
             );
             // Poll on the first tick, then every 32 ms, independent of LED retries.
             let configured = (phase == 0).then(|| firmware.settings().imu_sample_rate());
@@ -288,9 +271,9 @@ impl FloatOutBoyMainWorker {
             // during sampling or drain cannot appear to be in the future.
             let now = clock.now();
             let outputs = prepare_main_thread_state_tick_at(state, io, input, &sample, now);
-            let wrote_in_persistence =
-                execute_pending_persistence(state, io, now, should_terminate);
-            if !wrote_in_drain && !wrote_in_persistence {
+            if state.execute_pending_persistence(io, now, should_terminate)
+                == ConfigPersistenceOutcome::Idle
+            {
                 maybe_store_odometer_backup(
                     state,
                     io,

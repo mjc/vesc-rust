@@ -2,7 +2,7 @@
 
 use crate::package::FloatOutBoyShared;
 use crate::package::app_data::MainCommand;
-use crate::package::state::{ConfigPersistenceOutcome, FloatOutBoyPackageState, MainConsumerTag};
+use crate::package::state::{FloatOutBoyPackageState, MainConsumerTag};
 use vescpkg_rs::{ConsumerPerm, FirmwareEffects, SystemInstant};
 
 #[cfg_attr(target_arch = "arm", inline(never))]
@@ -75,14 +75,12 @@ fn drain_main_cmd_queue(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
-    should_terminate: bool,
-) -> Result<bool, vescpkg_rs::ReadContended> {
+) -> Result<(), vescpkg_rs::ReadContended> {
     // Snapshot the command count first so a racing Save cannot overtake its tune.
     // At most 16 edits can be outstanding, so the wrapping byte is unambiguous.
     let count = shared.main_cmd_queue.len();
     let mut scratch = core::mem::MaybeUninit::uninit();
     let mut tune = shared.pending_tune.snapshot_into(&mut scratch)?;
-    let mut wrote_flash = false;
     let mut commands = (0..count).map_while(|_| shared.main_cmd_queue.pop(main_rx));
     loop {
         tune.apply_if(|words| {
@@ -99,12 +97,7 @@ fn drain_main_cmd_queue(
             *tune_order = tune_order.wrapping_add(1);
         }
         match cmd {
-            MainCommand::CfgSave => {
-                state.request_active_config_persistence();
-                wrote_flash |=
-                    state.flush_parked_config_persistence(io, now, false, should_terminate)
-                        == ConfigPersistenceOutcome::Attempted;
-            }
+            MainCommand::CfgSave => state.request_cfg_save(),
             MainCommand::CfgRestore => state.queue_config_restore(),
             MainCommand::Lock { disabled } => {
                 state.queue_config_lock(disabled);
@@ -128,7 +121,7 @@ fn drain_main_cmd_queue(
             }
         }
     }
-    Ok(wrote_flash)
+    Ok(())
 }
 
 pub(in crate::package) fn drain_main_inputs(
@@ -138,21 +131,11 @@ pub(in crate::package) fn drain_main_inputs(
     state: &mut FloatOutBoyPackageState,
     io: &FirmwareEffects,
     now: SystemInstant,
-    should_terminate: bool,
-) -> bool {
+) {
     drain_pending_config_mailbox(shared, state, now);
     drain_bms_sample_mailbox(shared, state);
     if shared.aux_motor_config.has_pending() || !shared.aux_events.is_empty() {
         drain_aux_events_queue(shared, main_rx, state);
     }
-    drain_main_cmd_queue(
-        shared,
-        main_rx,
-        tune_order,
-        state,
-        io,
-        now,
-        should_terminate,
-    )
-    .unwrap_or(false)
+    let _ = drain_main_cmd_queue(shared, main_rx, tune_order, state, io, now);
 }

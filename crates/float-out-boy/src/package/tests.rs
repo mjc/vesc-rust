@@ -996,3 +996,293 @@ fn flywheel_exit_restores_normal_settings_before_engagement() {
         &[101, cmd, 0x80, 0, 0, 0, 0, 0],
     );
 }
+
+struct SaveOrderHarness<'a> {
+    fw: &'a FirmwareTest,
+    pkg: &'a vescpkg_rs::test_support::TestPackage<crate::FloatOutBoyPackage>,
+    main:
+        vescpkg_rs::test_support::TestWorker<'a, crate::FloatOutBoyPackage, FloatOutBoyMainWorker>,
+    pitch: Angle,
+}
+
+fn with_save_order_harness(
+    pitch: Angle,
+    warmup_ticks: usize,
+    run: impl FnOnce(&mut SaveOrderHarness<'_>),
+) {
+    let fw = FirmwareTest::new();
+    fw.set_imu_ready(true);
+    fw.set_imu_attitude(Angle::ZERO, pitch, Angle::ZERO);
+    fw.set_analog_voltages(0.0, 0.0);
+    let pkg = fw.start_package::<crate::FloatOutBoyPackage>().unwrap();
+    let main = pkg.worker::<FloatOutBoyMainWorker>().unwrap();
+    let mut harness = SaveOrderHarness {
+        fw: &fw,
+        pkg: &pkg,
+        main,
+        pitch,
+    };
+    harness.step(warmup_ticks);
+    run(&mut harness);
+    drop(harness);
+    assert_eq!(pkg.stop(), PackageStopDisposition::Drop);
+}
+
+impl SaveOrderHarness<'_> {
+    fn step(&mut self, count: usize) {
+        for _ in 0..count {
+            self.fw.advance_us(2_000);
+            assert!(
+                self.pkg
+                    .dispatch_imu_read(stationary_imu_sample(self.pitch))
+            );
+            self.main.step().unwrap();
+        }
+    }
+
+    fn send(&self, cmd: crate::protocol::FloatOutBoyAppDataCommand, payload: &[u8]) {
+        let mut packet = std::vec![crate::protocol::FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, cmd.id()];
+        packet.extend_from_slice(payload);
+        self.pkg.dispatch_app_data(&packet).unwrap();
+    }
+
+    fn tune_kp(&mut self, kp: i16) {
+        let mut tune = [0_u8; super::app_data::RT_TUNE_FULL_MAX_LEN];
+        tune[26..28].copy_from_slice(&kp.to_be_bytes());
+        self.send(crate::protocol::FloatOutBoyAppDataCommand::RtTune, &tune);
+    }
+
+    fn seed_legacy_imu(&self) {
+        self.fw.with_effects(|io| {
+            let s = io.settings();
+            s.set_imu_mahony_proportional_gain(
+                vescpkg_rs::ImuMahonyProportionalGain::try_new(2.0).unwrap(),
+            )
+            .unwrap();
+            s.set_imu_mahony_integral_gain(
+                vescpkg_rs::ImuMahonyIntegralGain::try_new(0.25).unwrap(),
+            )
+            .unwrap();
+            s.set_imu_acceleration_confidence_decay(vescpkg_rs::Ratio::from_ratio_const(0.8))
+                .unwrap();
+        });
+        self.fw.clear_settings_write_observations();
+    }
+
+    fn run_state(&self) -> crate::protocol::FloatOutBoyRunState {
+        self.pkg
+            .with_state(|s| s.all_data_payloads().ride_state().run_state())
+    }
+
+    fn kp(&self) -> [u8; 2] {
+        self.pkg.with_state(|s| {
+            let cfg = s.serialized_config();
+            [cfg[4], cfg[5]]
+        })
+    }
+
+    fn eeprom_kp(&self) -> [u8; 2] {
+        let persisted = self
+            .fw
+            .with_effects(|io| io.eeprom().read_image::<320>())
+            .unwrap();
+        [persisted[4], persisted[5]]
+    }
+}
+
+#[test]
+fn cfg_save_uses_current_tick_footpads_and_flushes_once_per_tick() {
+    use crate::protocol::{FloatOutBoyAppDataCommand as Cmd, FloatOutBoyRunState};
+
+    for (step_on, saves, expected_state, expected_writes) in [
+        (false, 1, FloatOutBoyRunState::Ready, 81),
+        (true, 0, FloatOutBoyRunState::Running, 0),
+        (true, 1, FloatOutBoyRunState::Running, 0),
+        (false, 3, FloatOutBoyRunState::Ready, 81),
+    ] {
+        with_save_order_harness(Angle::ZERO, 1_200, |h| {
+            assert_eq!(h.run_state(), FloatOutBoyRunState::Ready);
+            h.seed_legacy_imu();
+            let before = h.fw.eeprom_write_count();
+
+            if step_on {
+                h.fw.set_analog_voltages(3.0, 3.0);
+            }
+            for _ in 0..saves {
+                h.send(Cmd::CfgSave, &[]);
+            }
+            h.step(1);
+            assert_eq!(
+                h.run_state(),
+                expected_state,
+                "step_on={step_on} saves={saves}"
+            );
+            assert_eq!(h.fw.eeprom_write_count() - before, expected_writes);
+            assert_eq!(h.fw.float_setting_write_count(), 0);
+
+            // A save deferred by step-on flushes once parked again and migrates IMU settings.
+            if step_on && saves > 0 {
+                h.fw.set_analog_voltages(0.0, 0.0);
+                h.step(1_200);
+                assert_eq!(h.run_state(), FloatOutBoyRunState::Ready);
+                assert_eq!(h.fw.eeprom_write_count() - before, 81);
+                assert_eq!(h.fw.float_setting_write_count(), 3);
+            }
+        });
+    }
+}
+
+#[test]
+fn step_on_save_then_volatile_edit_defers_original_snapshot_and_migrates_later() {
+    use crate::protocol::{FloatOutBoyAppDataCommand as Cmd, FloatOutBoyRunState};
+
+    with_save_order_harness(Angle::ZERO, 1_200, |h| {
+        let default_kp = h.kp();
+        h.tune_kp(345);
+        h.step(1);
+        assert_eq!(h.kp(), 345_i16.to_be_bytes());
+        h.seed_legacy_imu();
+        let before = h.fw.eeprom_write_count();
+
+        h.fw.set_analog_voltages(3.0, 3.0);
+        h.send(Cmd::CfgSave, &[]);
+        h.send(Cmd::TuneDefaults, &[]);
+        h.step(1);
+        assert_eq!(h.run_state(), FloatOutBoyRunState::Running);
+        assert_eq!(h.kp(), default_kp);
+        assert_eq!(h.fw.eeprom_write_count(), before);
+        assert_eq!(h.fw.float_setting_write_count(), 0);
+
+        h.fw.set_analog_voltages(0.0, 0.0);
+        h.step(1_200);
+        assert_eq!(h.fw.eeprom_write_count() - before, 81);
+        assert_eq!(h.fw.float_setting_write_count(), 3);
+        assert_eq!(h.eeprom_kp(), 345_i16.to_be_bytes());
+        assert_eq!(h.kp(), default_kp);
+    });
+}
+
+#[test]
+fn same_drain_save_then_restore_or_lock_preserves_command_order() {
+    use crate::protocol::{FloatOutBoyAppDataCommand as Cmd, FloatOutBoyRunState};
+
+    for (lock, step_on) in [(false, false), (true, false), (false, true), (true, true)] {
+        with_save_order_harness(Angle::ZERO, 1_200, |h| {
+            let mut old_cfg = default_float_out_boy_config_bytes();
+            old_cfg[4..6].copy_from_slice(&111_i16.to_be_bytes());
+            h.fw.with_effects(|io| {
+                io.eeprom()
+                    .write_signature_committed_prefix::<320>(&old_cfg)
+                    .unwrap();
+            });
+            h.tune_kp(345);
+            h.step(1);
+            h.seed_legacy_imu();
+            let before = h.fw.eeprom_write_count();
+
+            if step_on {
+                h.fw.set_analog_voltages(3.0, 3.0);
+            }
+            h.send(Cmd::CfgSave, &[]);
+            h.send(Cmd::TuneDefaults, &[]);
+            if lock {
+                h.send(Cmd::Lock, &[1]);
+            } else {
+                h.send(Cmd::CfgRestore, &[]);
+            }
+            h.step(1);
+
+            if step_on {
+                assert_eq!(h.run_state(), FloatOutBoyRunState::Running, "lock={lock}");
+                assert_eq!(h.fw.eeprom_write_count(), before, "lock={lock}");
+                assert_eq!(h.fw.float_setting_write_count(), 0, "lock={lock}");
+                let expected = if lock {
+                    (Some(true), false)
+                } else {
+                    (None, true)
+                };
+                assert_eq!(
+                    h.pkg.with_state(FloatOutBoyPackageState::pending_restores),
+                    expected,
+                    "lock={lock}"
+                );
+            } else {
+                assert_eq!(h.fw.eeprom_write_count() - before, 81, "lock={lock}");
+                assert_eq!(h.fw.float_setting_write_count(), 3, "lock={lock}");
+                assert_eq!(
+                    h.pkg.with_state(FloatOutBoyPackageState::pending_restores),
+                    (None, false),
+                    "lock={lock}"
+                );
+                assert_eq!(h.eeprom_kp(), 345_i16.to_be_bytes(), "lock={lock}");
+                assert_eq!(h.kp(), 345_i16.to_be_bytes(), "lock={lock}");
+                assert_eq!(
+                    h.pkg
+                        .with_state(|s| s.active_config_image().metadata().disabled()),
+                    lock,
+                    "lock={lock}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn special_mode_save_ordering_handles_exit_and_step_on() {
+    use crate::protocol::{FloatOutBoyAppDataCommand as Cmd, FloatOutBoyMode};
+
+    for flywheel in [false, true] {
+        let (pitch, enter_cmd, enter_payload, exit_payload) = if flywheel {
+            (
+                Angle::from_degrees(80.0),
+                Cmd::Flywheel,
+                &[0x81, 90, 50, 30, 20, 1][..],
+                &[0x80, 0, 0, 0, 0, 0][..],
+            )
+        } else {
+            (Angle::ZERO, Cmd::Handtest, &[1][..], &[0][..])
+        };
+        with_save_order_harness(pitch, 120, |h| {
+            let normal = h.pkg.with_state(FloatOutBoyPackageState::serialized_config);
+            h.fw.with_effects(|io| {
+                io.eeprom()
+                    .write_signature_committed_prefix::<320>(&normal)
+                    .unwrap();
+            });
+
+            for (save_before_exit, step_on) in [(true, false), (false, true)] {
+                h.fw.set_analog_voltages(0.0, 0.0);
+                h.send(enter_cmd, enter_payload);
+                h.step(1);
+                let before = h.fw.eeprom_write_count();
+                if step_on {
+                    h.fw.set_analog_voltages(3.0, 3.0);
+                }
+                if save_before_exit {
+                    h.send(Cmd::CfgSave, &[]);
+                    h.send(enter_cmd, exit_payload);
+                } else {
+                    h.send(enter_cmd, exit_payload);
+                    h.send(Cmd::CfgSave, &[]);
+                }
+                h.step(1);
+                assert_eq!(
+                    h.pkg
+                        .with_state(|s| s.all_data_payloads().ride_state().mode()),
+                    FloatOutBoyMode::Normal,
+                    "flywheel={flywheel} save_before_exit={save_before_exit}"
+                );
+                assert_eq!(
+                    h.pkg.with_state(FloatOutBoyPackageState::serialized_config),
+                    normal,
+                    "flywheel={flywheel} save_before_exit={save_before_exit}"
+                );
+                assert_eq!(
+                    h.fw.eeprom_write_count(),
+                    before,
+                    "flywheel={flywheel} save_before_exit={save_before_exit}"
+                );
+            }
+        });
+    }
+}
