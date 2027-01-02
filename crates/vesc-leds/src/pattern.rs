@@ -165,14 +165,20 @@ pub trait Pattern {
         }
     }
 
-    /// Evaluate the pattern across `dst` (at most 255 pixels), writing wire-order
-    /// pixels directly into `dst`.
-    #[inline]
+    /// Yield one color per position. Patterns can prepare shared work once per frame.
+    fn frame(
+        &self,
+        len: u8,
+        phase: u8,
+    ) -> impl ExactSizeIterator<Item = Color> + DoubleEndedIterator {
+        (0..len).map(move |pos| self.sample(PixelContext { pos, len, phase }))
+    }
+
+    /// Write up to 255 pixels directly in wire order.
     fn render_into<P: Pixel>(&self, dst: &mut [P], phase: u8) {
         let len = u8::try_from(dst.len()).unwrap_or(u8::MAX);
-        for (idx, slot) in dst.iter_mut().take(usize::from(len)).enumerate() {
-            let pos = idx.to_le_bytes()[0];
-            *slot = P::from_color(self.sample(PixelContext { pos, len, phase }));
+        for (slot, color) in dst.iter_mut().zip(self.frame(len, phase)) {
+            *slot = P::from_color(color);
         }
     }
 }
@@ -181,6 +187,13 @@ impl<T: Pattern + ?Sized> Pattern for &T {
     #[inline]
     fn sample(&self, ctx: PixelContext) -> Color {
         (**self).sample(ctx)
+    }
+    fn frame(
+        &self,
+        len: u8,
+        phase: u8,
+    ) -> impl ExactSizeIterator<Item = Color> + DoubleEndedIterator {
+        (**self).frame(len, phase)
     }
 }
 
@@ -200,6 +213,13 @@ impl<P: Pattern> Pattern for Scaled<P> {
     fn sample(&self, ctx: PixelContext) -> Color {
         self.inner.sample(ctx).scaled(self.level)
     }
+    fn frame(
+        &self,
+        len: u8,
+        phase: u8,
+    ) -> impl ExactSizeIterator<Item = Color> + DoubleEndedIterator {
+        self.inner.frame(len, phase).map(|c| c.scaled(self.level))
+    }
 }
 
 /// Direction-reversed pattern produced by [`Pattern::reversed`].
@@ -213,6 +233,13 @@ impl<P: Pattern> Pattern for Reversed<P> {
     fn sample(&self, ctx: PixelContext) -> Color {
         let pos = ctx.len.saturating_sub(1).saturating_sub(ctx.pos);
         self.inner.sample(PixelContext { pos, ..ctx })
+    }
+    fn frame(
+        &self,
+        len: u8,
+        phase: u8,
+    ) -> impl ExactSizeIterator<Item = Color> + DoubleEndedIterator {
+        self.inner.frame(len, phase).rev()
     }
 }
 
@@ -301,6 +328,16 @@ impl<A: Pattern, B: Pattern> Pattern for Add<A, B> {
     #[inline]
     fn sample(&self, ctx: PixelContext) -> Color {
         self.first.sample(ctx).add_sat(self.second.sample(ctx))
+    }
+    fn frame(
+        &self,
+        len: u8,
+        phase: u8,
+    ) -> impl ExactSizeIterator<Item = Color> + DoubleEndedIterator {
+        self.first
+            .frame(len, phase)
+            .zip(self.second.frame(len, phase))
+            .map(|(a, b)| a.add_sat(b))
     }
 }
 
