@@ -3,7 +3,7 @@
 use crate::beeper::FloatOutBoyBeeperLevel;
 use crate::package::FloatOutBoyShared;
 use crate::package::state::{
-    self, BeeperOutput, ConfigPersistenceOutcome, ControllerInputSnapshot, ControllerInputSource,
+    self, BeeperOutput, ConfigPersistenceOutcome, ControllerInputSnapshot,
     FloatOutBoyHapticAudioCommand, FloatOutBoyPackageState, MainWorkerSeed, snapshot_motor_runtime,
 };
 use core::time::Duration;
@@ -127,15 +127,13 @@ struct MainTickOutputs {
 fn prepare_main_thread_state_tick_at(
     state: &mut FloatOutBoyPackageState,
     firmware: Firmware,
-    input: ControllerInputSnapshot,
+    input: Option<ControllerInputSnapshot>,
     sample: &state::MainSample,
     system_time_ticks: SystemInstant,
 ) -> MainTickOutputs {
-    let age = match input.source() {
-        ControllerInputSource::Disabled => VescSeconds::ZERO,
-        _ => firmware.clock().high_res_elapsed_since(input.sampled_at()),
-    };
-    state.refresh_controller_input(input, system_time_ticks, age);
+    state.refresh_controller_input(input, system_time_ticks, |at| {
+        firmware.clock().high_res_elapsed_since(at)
+    });
     let alert_level = state.beeper.tick_at(system_time_ticks);
     let effects = state.refresh_main_loop_runtime_state_elapsed(
         sample,
@@ -157,7 +155,7 @@ fn prepare_main_thread_state_tick_at(
 pub(super) fn prepare_main_thread_state_tick(
     state: &mut FloatOutBoyPackageState,
     firmware: Firmware,
-    input: ControllerInputSnapshot,
+    input: Option<ControllerInputSnapshot>,
     sample: &state::MainSample,
 ) -> (
     Option<FloatOutBoyBeeperLevel>,
@@ -269,13 +267,7 @@ impl FloatOutBoyMainWorker {
         let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
             // Sample the owned configuration before draining edits. Commit still
             // rejects a stale sample or a source changed during the drain.
-            let source = state.controller_input_source();
-            let input = match source {
-                ControllerInputSource::Disabled => ControllerInputSnapshot::DISABLED,
-                source => ControllerInputSnapshot::sample(source, firmware.inputs(), || {
-                    firmware.clock().high_res_now()
-                }),
-            };
+            let input = state.sample_controller_input(firmware);
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
             shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();

@@ -15,50 +15,38 @@ const REMOTE_COMMAND_DEFAULT_MOVE_SPEED: Speed = Speed::from_kilometers_per_hour
 const REMOTE_MOVE_INTEGRAL_LIMIT_NEWTON_METERS: f32 = 10.0;
 const INPUT_TILT_MAX_SPEED: AngularVelocity = AngularVelocity::from_degrees_per_second(100.0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) enum ControllerInputSource {
-    Disabled,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControllerInputSource {
     Remote,
     Ppm,
 }
 
+/// A configured source may be disconnected, but always has a time anchor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::package) struct ControllerInputSnapshot {
-    observation: ControllerInputObservation,
+    source: ControllerInputSource,
     sampled_at: HighResInstant,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ControllerInputObservation {
-    Disabled,
-    Remote(Option<(SignedRatio, VescSeconds)>),
-    Ppm(Option<(SignedRatio, VescSeconds)>),
+    reading: Option<(SignedRatio, VescSeconds)>,
 }
 
 /// Only a sample admitted for the current source and time can drive the board.
 #[derive(Clone, Copy)]
 pub(super) struct FreshPhysicalInput(SignedRatio);
 
-impl ControllerInputSnapshot {
-    pub(in crate::package) const DISABLED: Self = Self {
-        observation: ControllerInputObservation::Disabled,
-        sampled_at: HighResInstant::from_ticks(0),
-    };
-
-    pub(in crate::package) fn sample(
-        source: ControllerInputSource,
+impl ControllerInputSource {
+    pub(super) fn sample(
+        self,
         inputs: FirmwareInputs,
         sampled_at: impl FnOnce() -> HighResInstant,
-    ) -> Self {
-        Self::sample_with(
-            source,
-            || match source {
-                ControllerInputSource::Disabled => None,
-                ControllerInputSource::Remote => inputs
+    ) -> ControllerInputSnapshot {
+        ControllerInputSnapshot::sample_with(
+            self,
+            || match self {
+                Self::Remote => inputs
                     .remote()
                     .ok()
                     .map(|remote| (remote.joystick_y().ratio(), remote.age())),
-                ControllerInputSource::Ppm => inputs
+                Self::Ppm => inputs
                     .ppm()
                     .ok()
                     .map(|ppm| (ppm.value().ratio(), ppm.age())),
@@ -66,7 +54,9 @@ impl ControllerInputSnapshot {
             sampled_at,
         )
     }
+}
 
+impl ControllerInputSnapshot {
     pub(super) fn sample_with(
         source: ControllerInputSource,
         read_input: impl FnOnce() -> Option<(SignedRatio, VescSeconds)>,
@@ -75,16 +65,10 @@ impl ControllerInputSnapshot {
         // Anchor before the firmware age read. At long uptimes the system
         // timestamp may be derived from f32 seconds and stay unchanged over
         // multiple 10 kHz ticks; the high-resolution timer tracks that delay.
-        let sampled_at = sampled_at();
-        let observation = match source {
-            ControllerInputSource::Disabled => ControllerInputObservation::Disabled,
-            ControllerInputSource::Remote => ControllerInputObservation::Remote(read_input()),
-            ControllerInputSource::Ppm => ControllerInputObservation::Ppm(read_input()),
-        };
-
         Self {
-            observation,
-            sampled_at,
+            source,
+            sampled_at: sampled_at(),
+            reading: read_input(),
         }
     }
 
@@ -94,26 +78,25 @@ impl ControllerInputSnapshot {
         source: ControllerInputSource,
         elapsed: VescSeconds,
     ) -> Option<SignedRatio> {
-        self.fresh_at(source, elapsed).map(|input| input.0)
+        self.fresh_at(Some(source), |_| elapsed)
+            .map(|input| input.0)
     }
 
     pub(super) fn fresh_at(
         self,
-        expected_source: ControllerInputSource,
-        elapsed_since_sample: VescSeconds,
+        expected_source: Option<ControllerInputSource>,
+        elapsed_since: impl FnOnce(HighResInstant) -> VescSeconds,
     ) -> Option<FreshPhysicalInput> {
         // `servodec_get_time_since_update()` reports whole milliseconds, so
         // the actual PPM age can approach one millisecond beyond its value.
-        let (sample, age_uncertainty) = match (expected_source, self.observation) {
-            (ControllerInputSource::Remote, ControllerInputObservation::Remote(sample)) => {
-                (sample, 0.0)
-            }
-            (ControllerInputSource::Ppm, ControllerInputObservation::Ppm(sample)) => {
-                (sample, PPM_AGE_TRUNCATION.as_seconds())
-            }
-            _ => return None,
+        let age_uncertainty = match self.source {
+            ControllerInputSource::Remote => 0.0,
+            ControllerInputSource::Ppm => PPM_AGE_TRUNCATION.as_seconds(),
         };
-        let (raw, age) = sample?;
+        let (raw, age) = self
+            .reading
+            .filter(|_| Some(self.source) == expected_source)?;
+        let elapsed_since_sample = elapsed_since(self.sampled_at);
         // Firmware reports age as f32 seconds. Keep a small margin above the
         // strict cutoff and compare directly in seconds. Rounding the age to
         // system ticks can understate arbitrary sub-tick values by 50 us.
@@ -130,16 +113,9 @@ impl ControllerInputSnapshot {
         }
     }
 
-    pub(in crate::package) const fn sampled_at(self) -> HighResInstant {
+    #[cfg(test)]
+    pub(super) const fn sampled_at(self) -> HighResInstant {
         self.sampled_at
-    }
-
-    pub(in crate::package) const fn source(self) -> ControllerInputSource {
-        match self.observation {
-            ControllerInputObservation::Disabled => ControllerInputSource::Disabled,
-            ControllerInputObservation::Remote(_) => ControllerInputSource::Remote,
-            ControllerInputObservation::Ppm(_) => ControllerInputSource::Ppm,
-        }
     }
 }
 

@@ -111,8 +111,8 @@ pub(in crate::package) use motor_runtime::{
     MotorConfigSnapshot, MotorRuntimeSnapshot, snapshot_motor_config, snapshot_motor_runtime,
 };
 use refloat_protocol::LightsStatus;
-use remote_control::RemoteControlState;
-pub(in crate::package) use remote_control::{ControllerInputSnapshot, ControllerInputSource};
+pub(in crate::package) use remote_control::ControllerInputSnapshot;
+use remote_control::{ControllerInputSource, RemoteControlState};
 use reverse_stop::ReverseStop;
 use ride_modifiers::{RideModifierInput, RideModifierState};
 use ride_transition::ImuRuntimeSnapshot;
@@ -1037,29 +1037,31 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn refresh_controller_input(
         &mut self,
-        sample: remote_control::ControllerInputSnapshot,
+        sample: Option<ControllerInputSnapshot>,
         now: SystemInstant,
-        elapsed_since_sample: VescSeconds,
+        elapsed_since: impl FnOnce(vescpkg_rs::HighResInstant) -> VescSeconds,
     ) {
-        // C map: cutoff `remote_input` gives command input priority for 0.5 s,
-        // selects UART/PPM, rejects samples at 0.5 s, then applies physical
-        // deadband, move-idle, and tilt-inversion behavior.
-        // Source changes between sampling and commit invalidate the physical
-        // input. Freshness is checked from the high-resolution sample anchor
-        // through this commit, so lock wait time can expire the sample.
-        let raw = sample.fresh_at(self.controller_input_source(), elapsed_since_sample);
+        // Draining commands can change the source or let a sample expire.
+        let raw =
+            sample.and_then(|input| input.fresh_at(self.controller_input_source(), elapsed_since));
         self.remote_control
             .refresh_physical_input(raw, now, self.disengage_ticks, &self.config);
     }
 
-    pub(in crate::package) fn controller_input_source(
-        &self,
-    ) -> remote_control::ControllerInputSource {
+    fn controller_input_source(&self) -> Option<ControllerInputSource> {
         match self.config.input_tilt_remote_type() {
-            1 => remote_control::ControllerInputSource::Remote,
-            2 => remote_control::ControllerInputSource::Ppm,
-            _ => remote_control::ControllerInputSource::Disabled,
+            1 => Some(ControllerInputSource::Remote),
+            2 => Some(ControllerInputSource::Ppm),
+            _ => None,
         }
+    }
+
+    pub(in crate::package) fn sample_controller_input(
+        &self,
+        firmware: vescpkg_rs::Firmware,
+    ) -> Option<ControllerInputSnapshot> {
+        self.controller_input_source()
+            .map(|source| source.sample(firmware.inputs(), || firmware.clock().high_res_now()))
     }
 
     pub(crate) fn record_bms_sample(&mut self, sample: BmsSample) {
@@ -1076,7 +1078,9 @@ impl FloatOutBoyPackageState {
             BeeperOutput::Release
         } else if owns_pin {
             level.map_or(BeeperOutput::Hold, BeeperOutput::Write)
-        } else if self.config.input_tilt_remote_type() == 2 && !self.config.beeper_enabled() {
+        } else if self.controller_input_source() == Some(ControllerInputSource::Ppm)
+            && !self.config.beeper_enabled()
+        {
             BeeperOutput::Release
         } else {
             BeeperOutput::Write(level.unwrap_or(FloatOutBoyBeeperLevel::Low))

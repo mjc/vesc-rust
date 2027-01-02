@@ -108,7 +108,6 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
     state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
     state.imu_timeout.init(sampled_at);
-    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
 
     let committed_at = SystemInstant::from_ticks(1_001);
     firmware.set_clock_ticks(committed_at.as_ticks());
@@ -118,7 +117,7 @@ fn main_thread_state_tick_does_not_expire_an_imu_sample_committed_during_samplin
     super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
-        input,
+        None,
         &crate::package::state::MainSample {
             telemetry: telemetry_snapshot,
             footpads: (
@@ -196,7 +195,7 @@ fn main_thread_tick_queues_and_flushes_eligible_deferred_config() {
     let _ = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
-        crate::package::state::ControllerInputSnapshot::DISABLED,
+        None,
         &crate::package::state::MainSample {
             telemetry,
             footpads: (
@@ -349,13 +348,12 @@ fn prepare_main_thread_state_tick_defers_foc_audio_until_after_lock_phase() {
     let mut state = FloatOutBoyPackageState::new(payloads);
     state.motor_config =
         crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
-    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
 
     let (_alert, command, _) = super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
-        input,
+        None,
         &crate::package::state::MainSample {
             telemetry: telemetry_snapshot,
             footpads: (
@@ -385,7 +383,6 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     state.motor_config =
         crate::package::state::snapshot_motor_config(firmware.telemetry(), firmware.settings());
     let telemetry_snapshot = crate::package::state::snapshot_motor_runtime(firmware.telemetry());
-    let input = crate::package::state::ControllerInputSnapshot::DISABLED;
 
     // Simulate an intervening roll beyond startup tolerance before the tick enters the lock.
     firmware.set_imu_attitude(Angle::from_degrees(80.0), Angle::ZERO, Angle::ZERO);
@@ -393,7 +390,7 @@ fn prepare_main_thread_state_tick_reads_locked_imu_roll_after_prelock_sampling()
     super::main_worker::prepare_main_thread_state_tick(
         &mut state,
         *firmware.firmware(),
-        input,
+        None,
         &crate::package::state::MainSample {
             telemetry: telemetry_snapshot,
             footpads: (

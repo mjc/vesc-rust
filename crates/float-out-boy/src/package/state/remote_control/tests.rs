@@ -75,7 +75,7 @@ fn disconnected_controller_snapshot_carries_no_active_values() {
     let snapshot =
         ControllerInputSnapshot::sample_with(ControllerInputSource::Remote, || None, || sampled_at);
 
-    assert_eq!(snapshot.source(), ControllerInputSource::Remote);
+    assert_eq!(snapshot.source, ControllerInputSource::Remote);
     assert_eq!(snapshot.sampled_at(), sampled_at);
     assert_eq!(
         snapshot.raw_at(ControllerInputSource::Remote, VescSeconds::ZERO),
