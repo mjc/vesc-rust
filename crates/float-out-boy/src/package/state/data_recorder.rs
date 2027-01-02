@@ -115,12 +115,6 @@ fn log_recorder_rejection(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::package) enum FloatOutBoyStopCause {
-    Fault(super::FloatOutBoyStopCondition),
-    FlywheelFootpad,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::package) struct RecorderStatus(u32);
 
 impl RecorderStatus {

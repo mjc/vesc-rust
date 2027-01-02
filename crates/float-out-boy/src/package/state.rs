@@ -95,8 +95,8 @@ pub(in crate::package) use charging::ChargingStateCommand;
 use darkride::DarkRide;
 use data_recorder::DataRecorderDomain;
 pub(in crate::package) use data_recorder::{
-    DataRecorderTrigger, FloatOutBoyStopCause, RecorderConsTag, RecorderProdTag,
-    RecorderSampleFrame, RecorderSampler, RecorderStatus,
+    DataRecorderTrigger, RecorderConsTag, RecorderProdTag, RecorderSampleFrame, RecorderSampler,
+    RecorderStatus,
 };
 use flywheel::FloatOutBoyFlywheelRuntime;
 pub(in crate::package) use flywheel::{
@@ -259,13 +259,8 @@ impl FaultTimers {
     }
 
     /// Refresh the dirty-landing pitch window when stopping upright on full switch.
-    pub(super) fn record_stop(
-        &mut self,
-        now: SystemInstant,
-        stop_condition: Option<FloatOutBoyStopCondition>,
-        darkride_active: bool,
-    ) {
-        if stop_condition == Some(FloatOutBoyStopCondition::SwitchFull) && !darkride_active {
+    fn record_stop(&mut self, now: SystemInstant, cause: StopCause, darkride_active: bool) {
+        if cause == StopCause::Fault(FloatOutBoyStopCondition::SwitchFull) && !darkride_active {
             self.angle_pitch = now;
         }
     }
@@ -279,6 +274,30 @@ impl FaultTimers {
         stop_condition == FloatOutBoyStopCondition::SwitchFull
             && now.wrapping_duration_since(self.angle_pitch)
                 <= TickDuration::saturating_from_secs(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopCause {
+    Fault(FloatOutBoyStopCondition),
+    FlywheelFootpad,
+}
+
+impl FloatOutBoyRideState {
+    fn stopped(self, cause: StopCause) -> Self {
+        let stopped = self
+            .with_run_state(FloatOutBoyRunState::Ready)
+            .with_wheelslip(FloatOutBoyWheelSlipState::None);
+        match cause {
+            StopCause::Fault(condition) => stopped.with_stop_condition(condition),
+            StopCause::FlywheelFootpad => stopped,
+        }
+    }
+
+    fn engaged(self) -> Self {
+        self.with_run_state(FloatOutBoyRunState::Running)
+            .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::Centering)
+            .with_stop_condition(FloatOutBoyStopCondition::None)
     }
 }
 
@@ -1235,10 +1254,7 @@ impl FloatOutBoyPackageState {
             let ride_state = self.all_data_payloads.ride_state();
             if ride_state.run_state() == FloatOutBoyRunState::Running {
                 self.all_data_payloads.set_ride_state(
-                    ride_state
-                        .with_run_state(FloatOutBoyRunState::Ready)
-                        .with_stop_condition(FloatOutBoyStopCondition::ImuTimeout)
-                        .with_wheelslip(FloatOutBoyWheelSlipState::None),
+                    ride_state.stopped(StopCause::Fault(FloatOutBoyStopCondition::ImuTimeout)),
                 );
                 self.disengage_ticks = now;
                 recorder_trigger = Some(DataRecorderTrigger::Stop);
@@ -1279,31 +1295,20 @@ impl FloatOutBoyPackageState {
         self.beeper.sync_clock(now);
     }
 
-    pub(super) fn record_engage(&mut self, now: SystemInstant) -> DataRecorderTrigger {
+    fn record_engage(&mut self, now: SystemInstant) {
         self.play_motor_click();
         self.engage_ticks = now;
         self.idle_voltage = BatteryVoltage::default();
         self.last_idle_ticks = self.idle_ticks;
         self.faults.reset_on_engage(now);
-        DataRecorderTrigger::Start
     }
 
-    pub(super) fn record_fault_stop(
-        &mut self,
-        now: SystemInstant,
-        cause: data_recorder::FloatOutBoyStopCause,
-        darkride_active: bool,
-    ) -> DataRecorderTrigger {
-        let (stop_condition, flywheel_footpad_pressed) = match cause {
-            data_recorder::FloatOutBoyStopCause::Fault(condition) => (Some(condition), false),
-            data_recorder::FloatOutBoyStopCause::FlywheelFootpad => (None, true),
-        };
+    fn record_fault_stop(&mut self, now: SystemInstant, cause: StopCause, darkride_active: bool) {
         self.play_motor_click();
         self.disengage_ticks = now;
-        self.faults
-            .record_stop(now, stop_condition, darkride_active);
-        self.flywheel.latch_abort(flywheel_footpad_pressed);
-        DataRecorderTrigger::Stop
+        self.faults.record_stop(now, cause, darkride_active);
+        self.flywheel
+            .latch_abort(cause == StopCause::FlywheelFootpad);
     }
 
     fn led_runtime_status(&self) -> LightsStatus {

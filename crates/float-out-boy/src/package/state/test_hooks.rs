@@ -575,7 +575,7 @@ fn imu_recovery_requires_a_fresh_check_and_grace_after_the_last_timeout() {
 }
 
 mod fault_timer_tests {
-    use super::{FaultTimers, FloatOutBoyStopCondition, SystemInstant};
+    use super::{FaultTimers, FloatOutBoyStopCondition, StopCause, SystemInstant};
 
     #[test]
     fn fault_timers_reset_all_on_engage_and_gate_dirty_landing_window() {
@@ -590,7 +590,7 @@ mod fault_timer_tests {
         let darkride_stop = SystemInstant::from_ticks(30_000);
         timers.record_stop(
             darkride_stop,
-            Some(FloatOutBoyStopCondition::SwitchFull),
+            StopCause::Fault(FloatOutBoyStopCondition::SwitchFull),
             true,
         );
         assert_eq!(timers.angle_pitch, engage_at);
@@ -598,7 +598,7 @@ mod fault_timer_tests {
         let upright_stop = SystemInstant::from_ticks(40_000);
         timers.record_stop(
             upright_stop,
-            Some(FloatOutBoyStopCondition::SwitchFull),
+            StopCause::Fault(FloatOutBoyStopCondition::SwitchFull),
             false,
         );
         assert_eq!(timers.angle_pitch, upright_stop);

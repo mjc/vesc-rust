@@ -13,10 +13,7 @@ fn running_normal() -> FloatOutBoyRideState {
 #[test]
 fn state_transition_stop_action_sets_ready_and_clears_wheelslip() {
     let previous = running_normal().with_wheelslip(FloatOutBoyWheelSlipState::Detected);
-    let output = apply_float_out_boy_transition(
-        previous,
-        FloatOutBoyStateTransition::fault(FloatOutBoyStopCondition::Quickstop),
-    );
+    let output = previous.stopped(StopCause::Fault(FloatOutBoyStopCondition::Quickstop));
 
     // Upstream `state_stop` writes READY and clears wheelslip at
     // `third_party/float-out-boy/src/state.c:29-33`; this takes precedence over
@@ -35,10 +32,7 @@ fn state_transition_flywheel_footpad_stop_preserves_stop_reason() {
     let previous = running_normal()
         .with_stop_condition(FloatOutBoyStopCondition::Pitch)
         .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
-    let output = apply_float_out_boy_transition(
-        previous,
-        FloatOutBoyStateTransition::Stop(FloatOutBoyStopCause::FlywheelFootpad),
-    );
+    let output = previous.stopped(StopCause::FlywheelFootpad);
 
     assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);
     assert_eq!(output.stop_condition(), FloatOutBoyStopCondition::Pitch);
@@ -54,7 +48,7 @@ fn state_transition_engage_sets_running_centering_and_clears_stop_like_float_out
         FloatOutBoyStopCondition::Pitch,
     )
     .with_charging(FloatOutBoyChargingState::NotCharging);
-    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::Engage);
+    let output = previous.engaged();
 
     // Upstream `state_engage` writes RUNNING, SAT_CENTERING, and STOP_NONE
     // at `third_party/float-out-boy/src/state.c:36-39`.
@@ -67,34 +61,87 @@ fn state_transition_engage_sets_running_centering_and_clears_stop_like_float_out
 }
 
 #[test]
-fn state_transition_ready_flywheel_stop_returns_to_normal_like_float_out_boy_ready_loop() {
-    let previous = FloatOutBoyRideState::new(
+fn state_transition_preserves_pushback_without_stop_or_engage() {
+    let mut state = FloatOutBoyPackageState::default();
+    state.all_data_payloads.ride_state = FloatOutBoyRideState::new(
         FloatOutBoyRunState::Ready,
-        FloatOutBoyMode::Flywheel,
-        FloatOutBoySetpointAdjustment::None,
+        FloatOutBoyMode::Normal,
+        FloatOutBoySetpointAdjustment::PushbackDuty,
         FloatOutBoyStopCondition::None,
     );
-    let output =
-        apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::RestoreFlywheel);
+    let telemetry = snapshot_with_temps(25.0, 25.0);
+    let imu = ImuRuntimeSnapshot {
+        is_ready: false,
+        pitch: Angle::ZERO,
+        roll: Angle::ZERO,
+        yaw: Angle::ZERO,
+    };
 
-    // Upstream READY stops FLYWHEEL before startup checks at
-    // `third_party/float-out-boy/src/main.c:957-963`.
+    let (restore, trigger) = refresh(
+        &mut state,
+        &telemetry,
+        &imu,
+        SystemInstant::from_ticks(0),
+        VescSeconds::from_seconds(0.001),
+    );
+
+    assert_eq!(restore, None);
+    assert_eq!(trigger, None);
+    let output = state.all_data_payloads.ride_state();
     assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);
-    assert_eq!(output.mode(), FloatOutBoyMode::Normal);
-}
-
-#[test]
-fn state_transition_preserves_pushback_without_stop_or_engage() {
-    let previous =
-        running_normal().with_setpoint_adjustment(FloatOutBoySetpointAdjustment::PushbackDuty);
-
-    let output = apply_float_out_boy_transition(previous, FloatOutBoyStateTransition::Hold);
-
     assert_eq!(
         output.setpoint_adjustment(),
         FloatOutBoySetpointAdjustment::PushbackDuty,
     );
     assert_eq!(output.wheelslip(), FloatOutBoyWheelSlipState::None);
+}
+
+#[test]
+fn flywheel_abort_skips_engagement_and_resets_control_only_on_startup() {
+    use FloatOutBoyRunState::{Ready, Startup};
+    use vescpkg_rs::{DutyCycle, SeqlockVersion};
+
+    let telemetry = snapshot_with_temps(25.0, 25.0);
+    let initial = Angle::from_degrees(9.0);
+    let duty = DutyCycle::new(SignedRatio::clamped(0.4));
+    for run in [Startup, Ready] {
+        let mut state = crate::package::test_support::board(run, FloatOutBoyMode::Flywheel);
+        state.all_data_payloads.duty_cycle = duty;
+        state.runtime_board_setpoint = initial;
+        state.imu_cfg_ver = SeqlockVersion::INITIAL;
+        state.beeper.set_enabled(true);
+        let imu = ImuRuntimeSnapshot {
+            is_ready: run == Startup,
+            pitch: Angle::from_degrees(2.5),
+            roll: Angle::ZERO,
+            yaw: Angle::ZERO,
+        };
+        let (restore, trigger) = refresh(
+            &mut state,
+            &telemetry,
+            &imu,
+            SystemInstant::from_ticks(0),
+            crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+        );
+
+        assert_eq!(restore, Some(super::super::RestoreKind::Flywheel));
+        assert_eq!(trigger, None);
+        let output = state.all_data_payloads.ride_state();
+        assert_eq!(output.run_state(), Ready);
+        assert_eq!(output.mode(), FloatOutBoyMode::Normal);
+        assert_eq!(state.imu_cfg_ver, SeqlockVersion::UNINITIALIZED);
+        assert_eq!(
+            state.beeper.take_level(),
+            Some(crate::beeper::FloatOutBoyBeeperLevel::High)
+        );
+        let (expected_duty, target) = if run == Startup {
+            (DutyCycle::default(), imu.pitch)
+        } else {
+            (duty, initial)
+        };
+        assert_eq!(state.all_data_payloads.duty_cycle, expected_duty);
+        assert_eq!(state.runtime_board_setpoint, target);
+    }
 }
 
 #[test]
@@ -107,10 +154,7 @@ fn state_transition_records_requested_stop_conditions_as_ready() {
         FloatOutBoyStopCondition::Roll,
         FloatOutBoyStopCondition::ReverseStop,
     ] {
-        let output = apply_float_out_boy_transition(
-            running_normal(),
-            FloatOutBoyStateTransition::fault(condition),
-        );
+        let output = running_normal().stopped(StopCause::Fault(condition));
 
         assert_eq!(output.run_state(), FloatOutBoyRunState::Ready);
         assert_eq!(output.stop_condition(), condition);
@@ -164,7 +208,6 @@ fn protective_tick(mode: FloatOutBoyMode, adjustment: Adjustment, motor_erpm: f3
             .with_setpoint_adjustment(adjustment),
         beep_reason: FloatOutBoyBeepReason::Sensors,
         beeper_alert: Some(FloatOutBoyBeeperAlert::Short(1)),
-        startup_became_ready: false,
         balance_pitch: Angle::ZERO,
         imu_pitch: Angle::ZERO,
         imu_roll: Angle::ZERO,

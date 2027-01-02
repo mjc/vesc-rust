@@ -210,19 +210,24 @@ fn main_distinguishes_repeated_frames_from_new_publications_at_the_same_tick() {
 
 #[test]
 fn startup_ready_gate_does_not_engage_active_footpads_until_next_loop() {
-    let app_data = SystemInstant::from_ticks(0);
     let telemetry = FirmwareTest::new();
     telemetry.set_imu_ready(true);
     let mut state = board(FloatOutBoyRunState::Startup, FloatOutBoyMode::Normal);
+    // Make engagement possible on both ticks so only the starting state gates it.
+    state.set_balance_filter_for_test(balance_filter_with_pitch(Angle::ZERO));
 
-    tick(&mut state, &telemetry, app_data.as_ticks());
-
-    // C map: `STATE_STARTUP` sets READY and breaks at
-    // `third_party/float-out-boy/src/main.c:833-852`; READY engagement cannot run
-    // until the next main-loop iteration.
+    tick(&mut state, &telemetry, 10);
     assert_eq!(
         state.all_data_payloads().ride_state().run_state(),
         FloatOutBoyRunState::Ready,
+    );
+
+    tick(&mut state, &telemetry, 20);
+    let ride = state.all_data_payloads().ride_state();
+    assert_eq!(ride.run_state(), FloatOutBoyRunState::Running);
+    assert_eq!(
+        ride.setpoint_adjustment(),
+        FloatOutBoySetpointAdjustment::Centering
     );
 }
 
