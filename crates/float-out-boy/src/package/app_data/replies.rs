@@ -218,16 +218,59 @@ pub(in crate::package) fn realtime_selected(
     let request = FloatOutBoyRealtimeSelectedRequest::parse(payload)?;
     let selected = request.with_gnss(|| fw.gnss().snapshot().ok())?;
     let timestamp = now();
-    let recorder_flags = shared.data_recorder_flags_lock_free();
+    let recorder_flags = if request
+        .mask1()
+        .contains(refloat_protocol::RtMask1::EXTRA_FLAGS)
+    {
+        shared.data_recorder_flags_lock_free()
+    } else {
+        crate::protocol::FloatOutBoyDataRecorderFlags::empty()
+    };
     let mut scratch = ReplyScratch::new();
-    let MergedSnapshot { data, details, imu } = scratch.read(shared)?;
-    let header =
-        realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
-    let live = realtime_live_values(details, imu);
+    let ride = if request.selects_ride() {
+        Some(shared.ride_telemetry.read_into_uninit(&mut scratch.ride)?)
+    } else {
+        None
+    };
+    let imu = if request.selects_imu() {
+        shared
+            .imu_to_main
+            .read_into_uninit_checked(&mut scratch.imu)
+            .ok()?
+    } else {
+        None
+    };
+    let live = FloatOutBoyRealtimeLiveValues::new(
+        vescpkg_rs::VescSeconds::ZERO,
+        imu.as_ref()
+            .map(|frame| frame.imu_frequency)
+            .unwrap_or_default(),
+        0.0,
+        ride.as_ref()
+            .map(|(_, details)| details.remote_input)
+            .unwrap_or_default(),
+        0.0,
+        0.0,
+        0.0,
+    );
+    let ride = ride.map(|(data, details)| {
+        if let Some(frame) = imu {
+            frame.update_ride(data, details.balance_reset_epoch);
+        }
+        let header =
+            realtime_header_from_snapshot(timestamp, recorder_flags, data, details.fatal_error);
+        (&*data, header)
+    });
     reply
         .write_with_scratch(|buf| {
             encode_float_out_boy_realtime_selected_response_into(
-                &selected, data, telemetry, &header, &live, buf,
+                &selected,
+                timestamp,
+                recorder_flags,
+                ride,
+                telemetry,
+                &live,
+                buf,
             )
             .map_err(|_| AppDataReplyError::PayloadTooLarge)
         })

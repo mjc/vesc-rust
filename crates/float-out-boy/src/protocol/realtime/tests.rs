@@ -56,9 +56,10 @@ fn encode_selected(
     let firmware = telemetry.firmware(payloads);
     let len = encode_float_out_boy_realtime_selected_response_into(
         &selected,
-        payloads,
+        header.timestamp(),
+        header.data_recorder(),
+        Some((payloads, header)),
         firmware.telemetry(),
-        &header,
         &live,
         &mut buf,
     )
@@ -394,9 +395,10 @@ fn selected_realtime_reserves_the_complete_header() {
     for capacity in 0..15 {
         let result = encode_float_out_boy_realtime_selected_response_into(
             &selected,
-            &ride,
+            selected_header(&ride).timestamp(),
+            selected_header(&ride).data_recorder(),
+            Some((&ride, selected_header(&ride))),
             firmware.telemetry(),
-            &selected_header(&ride),
             &selected_live_values(),
             &mut buf[..capacity],
         );
@@ -1306,9 +1308,10 @@ mod proptests {
             let firmware = sampled.firmware(&payloads);
             let response_len = encode_float_out_boy_realtime_selected_response_into(
                 &selected,
-                &payloads,
+                header.timestamp(),
+                header.data_recorder(),
+                Some((&payloads,header)),
                 firmware.telemetry(),
-                &header,
                 &live_values,
                 &mut response_buf,
             )
@@ -1362,5 +1365,47 @@ mod proptests {
                 bytes.len()
             );
         }
+    }
+}
+
+#[test]
+fn selected_realtime_mask_dependencies_match_every_verified_bit() {
+    use refloat_protocol::{RtMask1, RtMask2};
+
+    let ride_mask1 = RtMask1::STATE_FLAGS
+        | RtMask1::SPEED
+        | RtMask1::ERPM
+        | RtMask1::CURRENT
+        | RtMask1::DIR_CURRENT
+        | RtMask1::FILT_CURRENT
+        | RtMask1::DUTY_CYCLE
+        | RtMask1::BATTERY_CURRENT
+        | RtMask1::PITCH
+        | RtMask1::BALANCE_PITCH
+        | RtMask1::ROLL
+        | RtMask1::ADC_LEFT
+        | RtMask1::ADC_RIGHT
+        | RtMask1::REMOTE_INPUT
+        | RtMask1::SETPOINT
+        | RtMask1::ATR_SETPOINT
+        | RtMask1::BRAKE_TILT_SETPOINT
+        | RtMask1::TORQUE_TILT_SETPOINT
+        | RtMask1::TURN_TILT_SETPOINT
+        | RtMask1::REMOTE_SETPOINT
+        | RtMask1::BALANCE_CURRENT;
+    let imu_mask1 = RtMask1::PITCH
+        | RtMask1::BALANCE_PITCH
+        | RtMask1::ROLL
+        | RtMask1::BALANCE_CURRENT
+        | RtMask1::LOOP_FREQUENCY;
+    let ride_mask2 = RtMask2::CHARGING_VOLTAGE | RtMask2::CHARGING_CURRENT;
+    for bit in 0..32 {
+        let mask = 1_u32 << bit;
+        let first = selected_request(0, mask, 0);
+        let second = selected_request(0, 0, mask);
+        assert_eq!(first.selects_ride(), ride_mask1.bits() & mask != 0);
+        assert_eq!(first.selects_imu(), imu_mask1.bits() & mask != 0);
+        assert_eq!(second.selects_ride(), ride_mask2.bits() & mask != 0);
+        assert!(!second.selects_imu());
     }
 }

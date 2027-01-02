@@ -415,14 +415,22 @@ impl FloatOutBoyRealtimeDataHeader {
         matches!(self.ride_state.charging(), ChargingState::Charging)
     }
 
+    #[cfg(test)]
+    pub(super) const fn data_recorder(self) -> FloatOutBoyDataRecorderFlags {
+        self.data_recorder
+    }
+
+    pub(super) const fn extra_flags_for(data_recorder: FloatOutBoyDataRecorderFlags) -> u8 {
+        flag_if(
+            data_recorder.contains(FloatOutBoyDataRecorderFlags::RECORDING),
+            refloat_protocol::RtExtraFlags::RECORDING.bits(),
+        )
+    }
+
     /// Return the cutoff internal-realtime extra-flags byte.
     #[must_use]
     pub fn extra_flags_compat(self) -> u8 {
-        flag_if(
-            self.data_recorder
-                .contains(FloatOutBoyDataRecorderFlags::RECORDING),
-            refloat_protocol::RtExtraFlags::RECORDING.bits(),
-        )
+        Self::extra_flags_for(self.data_recorder)
     }
 
     /// Return the cutoff internal-realtime packed state flags.

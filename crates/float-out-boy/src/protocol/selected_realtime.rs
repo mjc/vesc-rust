@@ -5,9 +5,11 @@ use super::{
     FloatOutBoyRealtimeDataItem, FloatOutBoyRealtimeLiveValues, FloatOutBoyRealtimePrecision,
     FloatOutBoyRealtimeSelectedData, realtime_value,
 };
+use super::{FloatOutBoyDataRecorderFlags, FloatOutBoyRealtimeSelectedRequest};
 use crate::package::RideData;
 use refloat_protocol::{RtMask1, RtMask2};
 use vesc_protocol::buffer::{BeWriter, CursorError};
+use vescpkg_rs::SystemInstant;
 use vescpkg_rs::{FirmwareMotorTelemetry, GnssSnapshot, VescMessage};
 
 /// Exact maximum size of the cutoff's currently selectable response fields.
@@ -17,7 +19,12 @@ pub const FLOAT_OUT_BOY_REALTIME_SELECTED_RESPONSE_CAPACITY: usize = 188;
 // Command 33 packs the numeric fields from mask 1 bit 6, then mask 2 bit 0.
 // Read firmware-backed values only when their bit is selected.
 enum SelectedValue {
-    Realtime(FloatOutBoyRealtimeDataItem),
+    Ride(FloatOutBoyRealtimeDataItem),
+    Merged(FloatOutBoyRealtimeDataItem),
+    BatteryVoltage,
+    MosfetTemperature,
+    MotorTemperature,
+    ControlFrequency,
     BatterySoc,
     Odometer,
     Distance,
@@ -32,33 +39,33 @@ enum SelectedValue {
 
 const MASK1_VALUES: [SelectedValue; 25] = {
     use FloatOutBoyRealtimeDataItem as Item;
-    use SelectedValue::{BatterySoc, Realtime};
+    use SelectedValue::{BatterySoc, Merged, Ride};
     [
-        Realtime(Item::MotorSpeed),
-        Realtime(Item::MotorErpm),
-        Realtime(Item::MotorCurrent),
-        Realtime(Item::MotorDirectionalCurrent),
-        Realtime(Item::MotorFilteredCurrent),
-        Realtime(Item::MotorDutyCycle),
-        Realtime(Item::MotorBatteryVoltage),
-        Realtime(Item::MotorBatteryCurrent),
+        Ride(Item::MotorSpeed),
+        Ride(Item::MotorErpm),
+        Ride(Item::MotorCurrent),
+        Ride(Item::MotorDirectionalCurrent),
+        Ride(Item::MotorFilteredCurrent),
+        Ride(Item::MotorDutyCycle),
+        SelectedValue::BatteryVoltage,
+        Ride(Item::MotorBatteryCurrent),
         BatterySoc,
-        Realtime(Item::MotorMosfetTemperature),
-        Realtime(Item::MotorTemperature),
-        Realtime(Item::ImuPitch),
-        Realtime(Item::ImuBalancePitch),
-        Realtime(Item::ImuRoll),
-        Realtime(Item::FootpadAdc1),
-        Realtime(Item::FootpadAdc2),
-        Realtime(Item::RemoteInput),
-        Realtime(Item::Setpoint),
-        Realtime(Item::AtrSetpoint),
-        Realtime(Item::BrakeTiltSetpoint),
-        Realtime(Item::TorqueTiltSetpoint),
-        Realtime(Item::TurnTiltSetpoint),
-        Realtime(Item::RemoteSetpoint),
-        Realtime(Item::BalanceCurrent),
-        Realtime(Item::ControlFrequency),
+        SelectedValue::MosfetTemperature,
+        SelectedValue::MotorTemperature,
+        Merged(Item::ImuPitch),
+        Merged(Item::ImuBalancePitch),
+        Merged(Item::ImuRoll),
+        Ride(Item::FootpadAdc1),
+        Ride(Item::FootpadAdc2),
+        Ride(Item::RemoteInput),
+        Ride(Item::Setpoint),
+        Ride(Item::AtrSetpoint),
+        Ride(Item::BrakeTiltSetpoint),
+        Ride(Item::TorqueTiltSetpoint),
+        Ride(Item::TurnTiltSetpoint),
+        Ride(Item::RemoteSetpoint),
+        Merged(Item::BalanceCurrent),
+        SelectedValue::ControlFrequency,
     ]
 };
 
@@ -73,6 +80,47 @@ const MASK2_VALUES: [SelectedValue; 9] = [
     SelectedValue::WattHoursCharged,
     SelectedValue::MotorId,
 ];
+
+// Derive the read masks from the same table that determines wire order.
+struct SnapshotMasks {
+    ride: u32,
+    imu: u32,
+}
+
+const fn snapshot_masks(mut fields: &[SelectedValue], mut bit: u32) -> SnapshotMasks {
+    let (mut ride, mut imu) = (0, 0);
+    while let [field, rest @ ..] = fields {
+        match field {
+            SelectedValue::Merged(_) => {
+                ride |= bit;
+                imu |= bit;
+            }
+            SelectedValue::Ride(_)
+            | SelectedValue::ChargeVoltage
+            | SelectedValue::ChargeCurrent => ride |= bit,
+            SelectedValue::ControlFrequency => imu |= bit,
+            _ => {}
+        }
+        fields = rest;
+        bit <<= 1;
+    }
+    SnapshotMasks { ride, imu }
+}
+
+impl FloatOutBoyRealtimeSelectedRequest {
+    const FIRST: SnapshotMasks = snapshot_masks(&MASK1_VALUES, RtMask1::SPEED.bits());
+    const SECOND: SnapshotMasks = snapshot_masks(&MASK2_VALUES, RtMask2::ODOMETER.bits());
+
+    pub(crate) const fn selects_ride(self) -> bool {
+        self.mask1().bits() & (Self::FIRST.ride | RtMask1::STATE_FLAGS.bits()) != 0
+            || self.mask2().bits() & Self::SECOND.ride != 0
+    }
+
+    pub(crate) const fn selects_imu(self) -> bool {
+        const { assert!(Self::SECOND.imu == 0) }
+        self.mask1().bits() & Self::FIRST.imu != 0
+    }
+}
 
 #[derive(VescMessage)]
 #[vesc_message(prefix = [FLOAT_OUT_BOY_APP_DATA_PACKAGE_ID, FloatOutBoyAppDataCommand::RealtimeData.id()])]
@@ -90,9 +138,10 @@ struct SelectedHeader {
 /// Returns [`CursorError`] when `out` cannot hold the encoded response.
 pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
     selected: &FloatOutBoyRealtimeSelectedData,
-    payloads: &RideData,
+    timestamp: SystemInstant,
+    recorder: FloatOutBoyDataRecorderFlags,
+    ride: Option<(&RideData, FloatOutBoyRealtimeDataHeader)>,
     telemetry: FirmwareMotorTelemetry,
-    header: &FloatOutBoyRealtimeDataHeader,
     live: &FloatOutBoyRealtimeLiveValues,
     out: &mut [u8],
 ) -> Result<usize, CursorError> {
@@ -105,7 +154,7 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
         control_flags: request.control_flags(),
         mask1: request.mask1().bits(),
         mask2: request.mask2().bits(),
-        timestamp: header.timestamp().as_ticks(),
+        timestamp: timestamp.as_ticks(),
     }
     .encode(prefix)
     .ok_or(error)?;
@@ -113,10 +162,10 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
     let mask = request.mask1();
     let precision = request.precision();
     if mask.contains(RtMask1::EXTRA_FLAGS) {
-        writer.write_u8(header.extra_flags_compat())?;
+        writer.write_u8(FloatOutBoyRealtimeDataHeader::extra_flags_for(recorder))?;
     }
     if mask.contains(RtMask1::STATE_FLAGS) {
-        writer.write_u32(header.state_flags_compat())?;
+        writer.write_u32(ride.ok_or(error)?.1.state_flags_compat())?;
     }
     let first = selected_values(
         mask.bits() >> RtMask1::SPEED.bits().trailing_zeros(),
@@ -125,7 +174,19 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
     let second = selected_values(request.mask2().bits(), &MASK2_VALUES);
     for field in first.chain(second) {
         let value = match field {
-            SelectedValue::Realtime(item) => realtime_value(payloads, *item, live, telemetry),
+            SelectedValue::Ride(item) | SelectedValue::Merged(item) => {
+                realtime_value(ride.ok_or(error)?.0, *item, live, telemetry)
+            }
+            SelectedValue::BatteryVoltage => telemetry.input_voltage().voltage().as_volts(),
+            SelectedValue::MosfetTemperature => telemetry
+                .mosfet_temperature()
+                .temperature()
+                .as_degrees_celsius(),
+            SelectedValue::MotorTemperature => telemetry
+                .motor_temperature()
+                .temperature()
+                .as_degrees_celsius(),
+            SelectedValue::ControlFrequency => live.control_frequency().as_hertz(),
             SelectedValue::BatterySoc => telemetry.battery_level().as_fraction(),
             SelectedValue::Odometer => {
                 writer.write_u32(super::truncating_u64_to_u32(
@@ -134,8 +195,12 @@ pub(crate) fn encode_float_out_boy_realtime_selected_response_into(
                 continue;
             }
             SelectedValue::Distance => telemetry.trip_distance().distance().as_meters(),
-            SelectedValue::ChargeVoltage => payloads.charging_voltage().voltage().as_volts(),
-            SelectedValue::ChargeCurrent => payloads.charging_current().current().as_amps(),
+            SelectedValue::ChargeVoltage => {
+                ride.ok_or(error)?.0.charging_voltage().voltage().as_volts()
+            }
+            SelectedValue::ChargeCurrent => {
+                ride.ok_or(error)?.0.charging_current().current().as_amps()
+            }
             SelectedValue::AmpHours => telemetry.amp_hours_discharged().charge().as_amp_hours(),
             SelectedValue::AmpHoursCharged => telemetry.amp_hours_charged().charge().as_amp_hours(),
             SelectedValue::WattHours => telemetry.watt_hours_discharged().energy().as_watt_hours(),

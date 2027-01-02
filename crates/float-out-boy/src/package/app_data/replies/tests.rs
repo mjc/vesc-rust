@@ -763,3 +763,76 @@ fn info_reads_published_led_and_recorder_flags_while_state_is_locked() {
     assert!(handled);
     assert_ne!(reply.staged_bytes().unwrap_or_default(), []);
 }
+
+fn run_realtime_selected(
+    shared: &FloatOutBoyShared,
+    fw: Firmware,
+    telemetry: FirmwareMotorTelemetry,
+    ticks: u32,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    use vescpkg_rs::MAX_APP_DATA_PAYLOAD_LEN;
+    let mut response = [0_u8; MAX_APP_DATA_PAYLOAD_LEN];
+    let mut reply = AppDataReply::new_for_test(&mut response);
+    super::realtime_selected(shared, fw, telemetry, &mut reply, payload, &mut || {
+        SystemInstant::from_ticks(ticks)
+    })?;
+    Some(reply.staged_bytes().unwrap_or_default().to_vec())
+}
+
+fn float32_auto_bytes(value: f32) -> [u8; 4] {
+    vesc_protocol::buffer::float32_auto_bits(value).to_be_bytes()
+}
+
+#[test]
+fn selected_realtime_ride_imu_preserves_reset_epochs() {
+    use refloat_protocol::RtMask1;
+
+    let ride = sample_all_data_payloads();
+    let firmware = crate::package::test_support::sample_reply_telemetry().firmware(&ride);
+    let state = FloatOutBoyPackageState::new(ride);
+    let epoch = state.ride_telemetry_snapshot().1.balance_reset_epoch;
+    let (shared, mut imu_perms) = FloatOutBoyShared::from_state_with_imu_perms_for_test(state);
+
+    let mask1 =
+        (RtMask1::PITCH | RtMask1::BALANCE_PITCH | RtMask1::ROLL | RtMask1::BALANCE_CURRENT).bits();
+    let packet = selected_packet(1, mask1, &[]);
+    let read = || {
+        run_realtime_selected(
+            &shared,
+            *firmware.firmware(),
+            firmware.telemetry(),
+            9,
+            &packet[2..],
+        )
+        .unwrap()
+    };
+    let mut frame = ImuToMainTelemetry {
+        pitch: vescpkg_rs::Angle::from_degrees(11.0),
+        balance_pitch: vescpkg_rs::Angle::from_degrees(22.0),
+        roll: vescpkg_rs::Angle::from_degrees(33.0),
+        balance_current: vescpkg_rs::MotorCurrent::new(vescpkg_rs::Current::from_amps(44.0)),
+        applied_balance_reset_epoch: epoch.wrapping_add(1),
+        ..Default::default()
+    };
+    let ride_expected: Vec<u8> = [
+        ride.pitch().as_degrees(),
+        ride.balance_pitch().as_degrees(),
+        ride.roll().as_degrees(),
+        ride.balance_current().current().as_amps(),
+    ]
+    .into_iter()
+    .flat_map(float32_auto_bytes)
+    .collect();
+
+    assert_eq!(&read()[15..], ride_expected.as_slice());
+    shared.imu_to_main.write_ref(&mut imu_perms.imu_tx, &frame);
+    assert_eq!(&read()[15..], ride_expected.as_slice());
+    frame.applied_balance_reset_epoch = epoch;
+    shared.imu_to_main.write_ref(&mut imu_perms.imu_tx, &frame);
+    let imu_expected: Vec<u8> = [11.0, 22.0, 33.0, 44.0]
+        .into_iter()
+        .flat_map(float32_auto_bytes)
+        .collect();
+    assert_eq!(&read()[15..], imu_expected.as_slice());
+}
