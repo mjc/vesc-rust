@@ -27,8 +27,9 @@ pub mod uart;
 pub use appconf::{
     APPCONF_DOCUMENT_SCHEMA_VERSION, AppConfClientError, AppConfExportDocument, AppConfProvenance,
     AppConfTransport, AppConfWritePolicy, AppConfWriteReport, DEFAULT_APPCONF_TIMEOUT,
-    detect_appconf_schema, export_appconf, patch_appconf_fields, read_appconf,
-    read_appconf_default, verify_durable_persistence_after_reboot, write_appconf_image,
+    detect_appconf_schema, export_appconf, export_appconf_default, patch_appconf_fields,
+    read_appconf, read_appconf_default, verify_durable_persistence_after_reboot,
+    write_appconf_image,
 };
 pub use discovery::{DiscoveredDevice, DiscoveryTransport, discover_devices};
 pub use error::{AppDataExchangeError, AppDataReply, VescClientError, VescClientFailure};

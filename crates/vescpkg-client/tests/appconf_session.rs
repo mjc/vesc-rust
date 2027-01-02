@@ -776,3 +776,56 @@ fn vesc_session_from_stream_implements_appconf_transport_end_to_end() {
     session.disconnect().expect("close session");
     device_thread.join().expect("join device thread");
 }
+
+#[test]
+fn v8_signatures_are_distinct_for_explicit_reads_and_writes() {
+    use AppConfSchemaVersion::{V8_00, V8_00Scaled};
+
+    for (device, other) in [(V8_00, V8_00Scaled), (V8_00Scaled, V8_00)] {
+        let mut mock = MockAppConfTransport::new(8, 0, device, 0);
+        let candidate = fill_image(other, 0);
+        let mismatch = |error| {
+            matches!(error,
+                AppConfClientError::IncompatibleSchema { expected, actual }
+                    if expected == other && actual == device
+            )
+        };
+        assert!(read_appconf_default(&mut mock, Some(other)).is_err_and(mismatch));
+        assert!(read_appconf(&mut mock, Some(other)).is_err_and(mismatch));
+        let policy = AppConfWritePolicy::StoreRequested {
+            verify_live_readback: true,
+        };
+        assert!(write_appconf_image(&mut mock, &candidate, policy).is_err_and(mismatch));
+        assert!(
+            verify_durable_persistence_after_reboot(&mut mock, &candidate).is_err_and(mismatch)
+        );
+        assert_eq!(mock.write_count, 0);
+    }
+}
+
+#[test]
+fn v8_scaled_export_and_patch_preview_preserve_signature() {
+    let mut mock = MockAppConfTransport::new(8, 0, AppConfSchemaVersion::V8_00Scaled, 0x00);
+    let exported = export_appconf(&mut mock, None).expect("export scaled 8.00");
+    assert_eq!(exported.signature_hex, "0xa1c79619");
+    let json = exported.to_json_pretty().unwrap();
+    assert_eq!(
+        AppConfExportDocument::from_json_str(&json).unwrap(),
+        exported
+    );
+    let report = patch_appconf_fields(
+        &mut mock,
+        [("app_uart_baudrate", AppConfFieldValue::U32(115_200))],
+        AppConfWritePolicy::DryRun,
+    )
+    .unwrap();
+    assert_eq!(
+        report.applied_image.schema(),
+        AppConfSchemaVersion::V8_00Scaled
+    );
+    assert_eq!(
+        &report.applied_image.as_bytes()[..4],
+        &0xa1c7_9619_u32.to_be_bytes()
+    );
+    assert_eq!(mock.write_count, 0);
+}

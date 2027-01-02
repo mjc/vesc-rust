@@ -546,6 +546,19 @@ impl std::error::Error for AppConfClientError {
     }
 }
 
+// COMM_FW_VERSION cannot distinguish the two 8.00 signatures. Only use
+// this relation for firmware metadata, never to compare two wire images.
+fn firmware_accepts(expected: AppConfSchemaVersion, actual: AppConfSchemaVersion) -> bool {
+    expected == actual
+        || matches!(
+            (expected, actual),
+            (
+                AppConfSchemaVersion::V8_00,
+                AppConfSchemaVersion::V8_00Scaled
+            )
+        )
+}
+
 /// Maps decoded `COMM_FW_VERSION` metadata to a supported [`AppConfSchemaVersion`].
 ///
 /// # Errors
@@ -605,11 +618,45 @@ pub fn export_appconf(
     transport: &mut impl AppConfTransport,
     can_node: Option<u8>,
 ) -> Result<AppConfExportDocument, AppConfClientError> {
+    export_appconf_command(transport, COMM_GET_APPCONF, can_node)
+}
+
+/// Exports the firmware defaults with the signature reported by the device.
+///
+/// # Errors
+///
+/// Returns the same errors as [`export_appconf`] for the default configuration.
+pub fn export_appconf_default(
+    transport: &mut impl AppConfTransport,
+    can_node: Option<u8>,
+) -> Result<AppConfExportDocument, AppConfClientError> {
+    export_appconf_command(transport, COMM_GET_APPCONF_DEFAULT, can_node)
+}
+
+fn export_appconf_command(
+    transport: &mut impl AppConfTransport,
+    command: u8,
+    can_node: Option<u8>,
+) -> Result<AppConfExportDocument, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
-    let schema = detect_appconf_schema(&fw_info)?;
-    let image = read_appconf(transport, Some(schema))?;
+    let image = read_firmware_appconf(transport, command, detect_appconf_schema(&fw_info)?)?;
     let provenance = AppConfProvenance::from_firmware_info(&fw_info, can_node);
     AppConfExportDocument::from_image(&image, provenance)
+}
+
+fn read_firmware_appconf(
+    transport: &mut impl AppConfTransport,
+    command: u8,
+    schema: AppConfSchemaVersion,
+) -> Result<AppConfImage, AppConfClientError> {
+    let image = read_appconf_command(transport, command, None)?;
+    if !firmware_accepts(schema, image.schema()) {
+        return Err(AppConfClientError::IncompatibleSchema {
+            expected: schema,
+            actual: image.schema(),
+        });
+    }
+    Ok(image)
 }
 
 /// Writes a validated candidate `app_configuration` image according to `policy`.
@@ -633,7 +680,7 @@ pub fn write_appconf_image(
 ) -> Result<AppConfWriteReport, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    if device_schema != candidate.schema() {
+    if !firmware_accepts(device_schema, candidate.schema()) {
         return Err(AppConfClientError::IncompatibleSchema {
             expected: device_schema,
             actual: candidate.schema(),
@@ -659,7 +706,7 @@ pub fn patch_appconf_fields<'a>(
 ) -> Result<AppConfWriteReport, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    let current = read_appconf(transport, Some(device_schema))?;
+    let current = read_firmware_appconf(transport, COMM_GET_APPCONF, device_schema)?;
     let mut candidate = current;
     candidate.apply_patch(updates)?;
     write_appconf_against_current(transport, &current, &candidate, policy)
@@ -684,7 +731,7 @@ pub fn verify_durable_persistence_after_reboot(
 ) -> Result<AppConfWriteOutcome, AppConfClientError> {
     let fw_info = transport.firmware_version()?;
     let device_schema = detect_appconf_schema(&fw_info)?;
-    if device_schema != expected.schema() {
+    if !firmware_accepts(device_schema, expected.schema()) {
         return Err(AppConfClientError::IncompatibleSchema {
             expected: expected.schema(),
             actual: device_schema,
@@ -913,8 +960,9 @@ fn parse_schema_label(label: &str) -> Result<AppConfSchemaVersion, AppConfClient
         "6.06" => Ok(AppConfSchemaVersion::V6_06),
         "7.00" => Ok(AppConfSchemaVersion::V7_00),
         "8.00" => Ok(AppConfSchemaVersion::V8_00),
+        "8.00-scaled" => Ok(AppConfSchemaVersion::V8_00Scaled),
         other => Err(AppConfClientError::InvalidDocument(format!(
-            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00, 8.00)"
+            "unsupported `firmware_schema` `{other}` (supported: 6.06, 7.00, 8.00, 8.00-scaled)"
         ))),
     }
 }

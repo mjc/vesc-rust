@@ -31,6 +31,7 @@ fn arb_schema() -> impl Strategy<Value = AppConfSchemaVersion> {
         Just(AppConfSchemaVersion::V6_06),
         Just(AppConfSchemaVersion::V7_00),
         Just(AppConfSchemaVersion::V8_00),
+        Just(AppConfSchemaVersion::V8_00Scaled),
     ]
 }
 
@@ -302,7 +303,7 @@ proptest! {
         let other_schema = match schema {
             AppConfSchemaVersion::V6_06 => AppConfSchemaVersion::V7_00,
             AppConfSchemaVersion::V7_00 => AppConfSchemaVersion::V8_00,
-            AppConfSchemaVersion::V8_00 => AppConfSchemaVersion::V6_06,
+            AppConfSchemaVersion::V8_00 | AppConfSchemaVersion::V8_00Scaled => AppConfSchemaVersion::V6_06,
         };
         let mut raw_other = vec![0x22_u8; other_schema.byte_len()];
         raw_other[..APPCONF_SIGNATURE_LEN]

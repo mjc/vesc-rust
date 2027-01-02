@@ -15,7 +15,7 @@ use vescpkg_client::{
     AppConfNoWriteReason, AppConfProvenance, AppConfSchemaVersion, AppConfTransport,
     AppConfWriteOutcome, AppConfWritePolicy, AppConfWriteReport, CanRoute, DeviceArgs,
     DeviceTarget, VescClientError, VescSession, detect_appconf_schema, export_appconf,
-    open_vesc_session, patch_appconf_fields, read_appconf_default,
+    export_appconf_default, open_vesc_session, patch_appconf_fields,
     verify_durable_persistence_after_reboot, write_appconf_image,
 };
 
@@ -327,13 +327,7 @@ pub(super) fn execute_export_with(
     can_node: Option<u8>,
 ) -> Result<AppConfExportDocument, AppConfClientError> {
     if default_config {
-        let info = transport.firmware_version()?;
-        let schema = detect_appconf_schema(&info)?;
-        let image = read_appconf_default(transport, Some(schema))?;
-        AppConfExportDocument::from_image(
-            &image,
-            AppConfProvenance::from_firmware_info(&info, can_node),
-        )
+        export_appconf_default(transport, can_node)
     } else {
         export_appconf(transport, can_node)
     }
@@ -766,6 +760,14 @@ mod tests {
             execute_inspect(&temp.0, Some("app_uart_baudrate"), false).expect("inspect 8.00");
         assert!(human.contains("schema: 8.00"));
         assert!(human.contains("app_uart_baudrate"));
+    }
+
+    #[test]
+    fn v8_default_export_preserves_the_scale_aware_signature() {
+        let mut transport = MockAppConfTransport::new(8, 0, AppConfSchemaVersion::V8_00Scaled);
+        let doc = execute_export_with(&mut transport, true, None).expect("export scaled defaults");
+        assert_eq!(doc.firmware_schema, AppConfSchemaVersion::V8_00Scaled);
+        assert_eq!(doc.signature_hex, "0xa1c79619");
     }
 
     #[test]

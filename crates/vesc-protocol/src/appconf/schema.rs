@@ -2,7 +2,7 @@
 //! assembled at compile time. The image codec only sees the finished table.
 
 use super::{APPCONF_SIGNATURE_LEN, AppConfFieldSpec, AppConfSchemaVersion, AppConfWireType};
-use AppConfSchemaVersion::{V6_06, V7_00, V8_00};
+use AppConfSchemaVersion::{V6_06, V7_00, V8_00, V8_00Scaled};
 use AppConfWireType::{Bitfield, Bool, Double16, Double32Auto, Enum, I8, U8, U16, U32};
 
 pub(super) const FW6: Layout<119> = layout(V6_06);
@@ -53,7 +53,7 @@ const fn layout<const N: usize>(version: AppConfSchemaVersion) -> Layout<N> {
     let (chuk_brake, extended_adc) = match version {
         V6_06 => (false, false),
         V7_00 => (true, false),
-        V8_00 => (true, true),
+        V8_00 | V8_00Scaled => (true, true),
     };
     general(&mut fields, version);
     application(&mut fields, version);
@@ -134,7 +134,7 @@ const fn general<const N: usize>(fields: &mut Builder<N>, version: AppConfSchema
         Enum {
             variants: match version {
                 V6_06 => CAN_MODES.split_at(4).0,
-                V7_00 | V8_00 => CAN_MODES,
+                V7_00 | V8_00 | V8_00Scaled => CAN_MODES,
             },
         },
     );
@@ -180,7 +180,7 @@ const fn application<const N: usize>(fields: &mut Builder<N>, version: AppConfSc
         Enum {
             variants: match version {
                 V6_06 | V7_00 => KILL_SWITCH_MODES.split_at(5).0,
-                V8_00 => KILL_SWITCH_MODES,
+                V8_00 | V8_00Scaled => KILL_SWITCH_MODES,
             },
         },
     );
@@ -436,7 +436,7 @@ const fn imu<const N: usize>(fields: &mut Builder<N>, version: AppConfSchemaVers
         Enum {
             variants: match version {
                 V6_06 | V7_00 => IMU_TYPES.split_at(6).0,
-                V8_00 => IMU_TYPES,
+                V8_00 | V8_00Scaled => IMU_TYPES,
             },
         },
     );
