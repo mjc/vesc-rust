@@ -1,10 +1,14 @@
 use super::{
-    FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_OFFSET, RuntimeTune,
-    TuneEdit, edit_booster_tune, edit_full_res_runtime_tune,
+    BRAKE_RUNTIME_LEN, FULL_RES_RUNTIME_RULES, FULL_RES_RUNTIME_TUNE_LEN, LEGACY_RUNTIME_TUNE_LEN,
+    PRIMARY_RUNTIME_LEN, RuntimeTune, SMOOTHING_RUNTIME_OFFSET, TORQUE_RUNTIME_LEN, TuneEdit,
+    edit_booster_tune, edit_full_res_runtime_tune, edit_runtime_tune,
 };
-use crate::config::FloatOutBoyConfig;
+use crate::beeper::FloatOutBoyBeeperLevel;
+use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage};
 use crate::package::state::ConfigPublication;
-use vescpkg_rs::{Angle, Current, MotorCurrent};
+use crate::package::test_support::{board, collect_beeper_ticks};
+use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+use vescpkg_rs::{Angle, Current, MotorCurrent, SystemInstant};
 
 #[test]
 fn booster_tune_decodes_both_nibble_endpoints() {
@@ -20,39 +24,150 @@ fn booster_tune_decodes_both_nibble_endpoints() {
     }
 }
 
+const TORQUE_ON_OFF_OFFSET: usize = PRIMARY_RUNTIME_LEN + TORQUE_RUNTIME_LEN - 1;
+const BRAKE_RUNTIME_END: usize = PRIMARY_RUNTIME_LEN + TORQUE_RUNTIME_LEN + BRAKE_RUNTIME_LEN;
+
+fn ready_beeper_board() -> crate::package::state::FloatOutBoyPackageState {
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    assert!(state.config.edit_via_wire(|editor| {
+        editor.set(FloatOutBoyConfigImage::BEEPER_ENABLED_FIELD, true)
+    }));
+    state.apply_config_runtime_state();
+    state
+}
+
 fn full_res_payload(words: [u16; 34]) -> [u8; FULL_RES_RUNTIME_TUNE_LEN] {
     let mut payload = [0; FULL_RES_RUNTIME_TUNE_LEN];
     for (index, word) in words.into_iter().enumerate() {
-        let offset = FULL_RES_RUNTIME_TUNE_OFFSET + index * 2;
+        let offset = LEGACY_RUNTIME_TUNE_LEN + index * 2;
         payload[offset..offset + 2].copy_from_slice(&word.to_be_bytes());
     }
     payload
 }
 
 #[test]
-fn runtime_tune_borrows_only_complete_legacy_prefixes() {
-    for (len, primary, torque, brake, extended, smoothing, full_res) in [
-        (0, false, false, false, false, false, false),
-        (11, false, false, false, false, false, false),
-        (12, true, false, false, false, false, false),
-        (15, true, false, false, false, false, false),
-        (16, true, true, false, false, false, false),
-        (17, true, true, true, false, false, false),
-        (18, true, true, true, false, false, false),
-        (19, true, true, true, true, false, false),
-        (25, true, true, true, true, false, false),
-        (26, true, true, true, true, true, false),
-        (93, true, true, true, true, true, false),
-        (94, true, true, true, true, true, true),
-    ] {
-        let payload = [0_u8; 94];
+fn runtime_tune_selects_full_res_only_when_complete() {
+    let payload = [0_u8; FULL_RES_RUNTIME_TUNE_LEN + 1];
+    for len in 0..=payload.len() {
         let tune = RuntimeTune::new(&payload[..len]);
-        assert_eq!(tune.primary.is_some(), primary, "length {len}");
-        assert_eq!(tune.torque.is_some(), torque, "length {len}");
-        assert_eq!(tune.brake.is_some(), brake, "length {len}");
-        assert_eq!(tune.extended.is_some(), extended, "length {len}");
-        assert_eq!(tune.smoothing.is_some(), smoothing, "length {len}");
-        assert_eq!(tune.full_res.is_some(), full_res, "length {len}");
+        assert_eq!(matches!(tune, RuntimeTune::FullRes { .. }), len >= 94);
+        assert_eq!(tune.has_brake(), len >= 17);
+    }
+}
+
+#[test]
+fn full_res_runtime_tune_matches_legacy_prefix_then_overlay() {
+    let mut non_default = FloatOutBoyConfig::defaults();
+    edit_booster_tune(&mut non_default, [0x47, 0x05, 0x32, 0x08]);
+
+    let mut rng = 0x402a_2ea3_u32;
+    for iteration in 0..4096 {
+        let mut bytes = [0_u8; FULL_RES_RUNTIME_TUNE_LEN + 1];
+        for byte in &mut bytes {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = if iteration < 256 {
+                u8::try_from(iteration).unwrap()
+            } else {
+                rng.to_be_bytes()[0]
+            };
+        }
+
+        let base = if iteration % 2 == 0 {
+            FloatOutBoyConfig::defaults()
+        } else {
+            non_default
+        };
+        let mut expected = base;
+        let mut actual = base;
+
+        edit_runtime_tune(
+            &mut expected,
+            RuntimeTune::new(&bytes[..LEGACY_RUNTIME_TUNE_LEN]),
+        );
+        edit_full_res_runtime_tune(&mut expected, &bytes);
+        edit_runtime_tune(&mut actual, RuntimeTune::new(&bytes));
+
+        assert_eq!(actual, expected, "iteration {iteration}");
+        assert_eq!(actual.to_image(), expected.to_image());
+    }
+}
+
+#[test]
+fn legacy_runtime_tune_preserves_prefix_scaling_and_ignores_trailing_bytes() {
+    let mut payload = [0x5a_u8; FULL_RES_RUNTIME_TUNE_LEN + 1];
+    // Keep torque[3] distinct so extended vs non-extended scaling differs.
+    payload[TORQUE_ON_OFF_OFFSET] = 0x24;
+    for (complete, trailing) in [
+        (PRIMARY_RUNTIME_LEN, TORQUE_ON_OFF_OFFSET),
+        (BRAKE_RUNTIME_END, SMOOTHING_RUNTIME_OFFSET - 1),
+        (SMOOTHING_RUNTIME_OFFSET, LEGACY_RUNTIME_TUNE_LEN - 1),
+        (LEGACY_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_LEN - 1),
+        (FULL_RES_RUNTIME_TUNE_LEN, FULL_RES_RUNTIME_TUNE_LEN + 1),
+    ] {
+        let mut exact = FloatOutBoyConfig::defaults();
+        let mut with_trailing = FloatOutBoyConfig::defaults();
+        edit_runtime_tune(&mut exact, RuntimeTune::new(&payload[..complete]));
+        edit_runtime_tune(&mut with_trailing, RuntimeTune::new(&payload[..trailing]));
+        assert_eq!(
+            with_trailing, exact,
+            "trailing bytes between {complete} and {trailing} must be ignored"
+        );
+    }
+
+    let mut without_extended = FloatOutBoyConfig::defaults();
+    let mut with_extended = FloatOutBoyConfig::defaults();
+    edit_runtime_tune(
+        &mut without_extended,
+        RuntimeTune::new(&payload[..BRAKE_RUNTIME_END]),
+    );
+    edit_runtime_tune(
+        &mut with_extended,
+        RuntimeTune::new(&payload[..SMOOTHING_RUNTIME_OFFSET]),
+    );
+    assert_f32_eq!(
+        without_extended
+            .balance()
+            .torque_tilt_filter_on_speed_limit()
+            .as_degrees_per_second(),
+        2.0
+    );
+    assert_f32_eq!(
+        with_extended
+            .balance()
+            .torque_tilt_filter_on_speed_limit()
+            .as_degrees_per_second(),
+        7.0
+    );
+}
+
+#[test]
+fn runtime_tune_beeps_only_when_brake_block_is_present() {
+    let now = SystemInstant::from_ticks(1);
+    let mut payload = [0x22_u8; FULL_RES_RUNTIME_TUNE_LEN + 1];
+    for len in [0, 11, 12, 15, 16] {
+        let mut state = ready_beeper_board();
+        assert!(state.apply_runtime_tune(&payload[..len], now));
+        assert_eq!(state.tick_beeper(), None, "unexpected beep for len {len}");
+    }
+
+    let mut baseline = ready_beeper_board();
+    assert!(baseline.apply_runtime_tune(&payload[..BRAKE_RUNTIME_END], now));
+    let expected = collect_beeper_ticks(&mut baseline, 1..=240);
+    assert!(
+        expected
+            .iter()
+            .any(|&(_, level)| level == FloatOutBoyBeeperLevel::High)
+    );
+
+    payload[LEGACY_RUNTIME_TUNE_LEN..].fill(0x01);
+    for len in [18, 19, 25, 26, 93, 94, 95] {
+        let mut state = ready_beeper_board();
+        assert!(state.apply_runtime_tune(&payload[..len], now));
+        assert_eq!(
+            collect_beeper_ticks(&mut state, 1..=240),
+            expected,
+            "len {len}"
+        );
     }
 }
 
@@ -108,7 +223,7 @@ fn full_res_tune_decodes_signed_big_endian_turn_tilt_before_clamping() {
 #[test]
 fn full_res_runtime_tune_ignores_incomplete_override_block() {
     let mut payload = vec![0; FULL_RES_RUNTIME_TUNE_LEN - 1];
-    payload[FULL_RES_RUNTIME_TUNE_OFFSET..].fill(0xff);
+    payload[LEGACY_RUNTIME_TUNE_LEN..].fill(0xff);
     let mut config = FloatOutBoyConfig::defaults();
     edit_full_res_runtime_tune(&mut config, &payload);
     assert_eq!(config.to_image(), FloatOutBoyConfig::defaults().to_image());
@@ -242,15 +357,24 @@ fn runtime_tune_rejects_zero_kp_or_kp2_while_running() {
     assert!(!state.apply_runtime_tune(&coarse, SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 
-    // Full-res RtTune with kp == 0.
+    // Empty / too-short payload is accepted without mutating config.
+    assert!(state.apply_runtime_tune(&[], SystemInstant::from_ticks(1)));
+    assert!(state.apply_runtime_tune(&[0_u8; 11], SystemInstant::from_ticks(1)));
+    assert_eq!(state.config, before);
+
+    // Full-res RtTune with kp == 0 or negative.
     let mut words = [100_u16; 34];
     words[0] = 0;
     assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
+    words[0] = u16::from_be_bytes((-1_i16).to_be_bytes());
+    assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 
-    // Full-res RtTune with kp2 == 0.
+    // Full-res RtTune with kp2 == 0 or negative.
     let mut words = [100_u16; 34];
     words[1] = 0;
+    assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
+    words[1] = u16::from_be_bytes((-1_i16).to_be_bytes());
     assert!(!state.apply_runtime_tune(&full_res_payload(words), SystemInstant::from_ticks(1)));
     assert_eq!(state.config, before);
 

@@ -145,7 +145,17 @@ impl FloatOutBoyConfig {
     }
 }
 
-const PRIMARY_RUNTIME_SPECS: ScaledTable<12> = scaled_specs![
+const PRIMARY_RUNTIME_LEN: usize = 12;
+const TORQUE_RUNTIME_LEN: usize = 4;
+const BRAKE_RUNTIME_LEN: usize = 1;
+const EXTENDED_RUNTIME_LEN: usize = 2;
+const SMOOTHING_RUNTIME_LEN: usize = 7;
+const BRAKE_OFFSET: usize = PRIMARY_RUNTIME_LEN + TORQUE_RUNTIME_LEN;
+const EXTENDED_OFFSET: usize = BRAKE_OFFSET + BRAKE_RUNTIME_LEN;
+const SMOOTHING_RUNTIME_OFFSET: usize = EXTENDED_OFFSET + EXTENDED_RUNTIME_LEN;
+const LEGACY_RUNTIME_TUNE_LEN: usize = SMOOTHING_RUNTIME_OFFSET + SMOOTHING_RUNTIME_LEN;
+
+const PRIMARY_RUNTIME_SPECS: ScaledTable<PRIMARY_RUNTIME_LEN> = scaled_specs![
     // mode(field, idx, shift, mask, scale, offset)
     Set(4, 0, 0, 0x0f, 10, 150),
     Set(6, 0, 4, 0x0f, 10, 0),
@@ -164,10 +174,10 @@ const PRIMARY_RUNTIME_SPECS: ScaledTable<12> = scaled_specs![
     Set(178, 10, 4, 0x0f, 1_000, 0),
 ];
 
-const ATR_FILTER_LIMIT_SPECS: ScaledTable<12> =
+const ATR_FILTER_LIMIT_SPECS: ScaledTable<PRIMARY_RUNTIME_LEN> =
     scaled_specs![Set(24, 7, 4, 0x03, 100, 300), Set(26, 7, 6, 0x03, 100, 200),];
 
-const TORQUE_RUNTIME_SPECS: ScaledTable<4> = scaled_specs![
+const TORQUE_RUNTIME_SPECS: ScaledTable<TORQUE_RUNTIME_LEN> = scaled_specs![
     Set(160, 0, 0, 0x0f, 50, 0),
     Set(162, 0, 4, 0x0f, 50, 0),
     Set(139, 1, 0, 0x0f, 30, 0),
@@ -177,15 +187,15 @@ const TORQUE_RUNTIME_SPECS: ScaledTable<4> = scaled_specs![
     Set(36, 3, 4, 0x0f, 100, 300),
 ];
 
-const BRAKE_RUNTIME_SPECS: ScaledTable<1> =
+const BRAKE_RUNTIME_SPECS: ScaledTable<BRAKE_RUNTIME_LEN> =
     scaled_specs![Set(14, 0, 0, 0x0f, 10, 10), Set(16, 0, 4, 0x0f, 10, 0),];
 
-const EXTENDED_RUNTIME_SPECS: ScaledTable<2> = scaled_specs![
+const EXTENDED_RUNTIME_SPECS: ScaledTable<EXTENDED_RUNTIME_LEN> = scaled_specs![
     SkipZero(12, 0, 0, 0x0f, 1_000, 10_000),
     SkipZero(147, 0, 4, 0x0f, 100, 0),
 ];
 
-const ATR_SPEED_OVERRIDE_SPECS: ScaledTable<2> =
+const ATR_SPEED_OVERRIDE_SPECS: ScaledTable<EXTENDED_RUNTIME_LEN> =
     scaled_specs![Set(24, 1, 0, 0x0f, 200, 0), Set(26, 1, 4, 0x0f, 200, 0),];
 
 const TILT_SPECS: ScaledTable<5> = scaled_specs![
@@ -218,7 +228,7 @@ const OTHER_TILTBACK_SPECS: ScaledTable<12> = scaled_specs![
     Set(95, 11, 0, 0xff, 100, 0),
 ];
 
-const SMOOTHING_FIELDS: [ConfigWireSlot; 7] = [
+const SMOOTHING_FIELDS: [ConfigWireSlot; SMOOTHING_RUNTIME_LEN] = [
     wire_slot!(18),
     wire_slot!(20),
     wire_slot!(22),
@@ -228,11 +238,10 @@ const SMOOTHING_FIELDS: [ConfigWireSlot; 7] = [
     wire_slot!(38),
 ];
 
-const FULL_RES_RUNTIME_TUNE_OFFSET: usize = 26;
 const FULL_RES_RUNTIME_TUNE_FIELD_COUNT: usize = 34;
 #[cfg(test)]
 const FULL_RES_RUNTIME_TUNE_LEN: usize =
-    FULL_RES_RUNTIME_TUNE_OFFSET + FULL_RES_RUNTIME_TUNE_FIELD_COUNT * 2;
+    LEGACY_RUNTIME_TUNE_LEN + FULL_RES_RUNTIME_TUNE_FIELD_COUNT * 2;
 
 #[derive(Clone, Copy)]
 struct FullResRule {
@@ -319,9 +328,30 @@ const FULL_RES_RUNTIME_RULES: [FullResRule; FULL_RES_RUNTIME_TUNE_FIELD_COUNT] =
 type FullResTune = [[u8; 2]; FULL_RES_RUNTIME_TUNE_FIELD_COUNT];
 
 fn edit_runtime_tune(config: &mut FloatOutBoyConfig, tune: RuntimeTune<'_>) {
-    if let Some(head) = tune.primary {
-        config.apply_scaled(head, &PRIMARY_RUNTIME_SPECS);
+    // The word block supersedes all fields except booster and smoothing.
+    let prefix = match tune {
+        RuntimeTune::Legacy(payload) => {
+            edit_legacy_runtime_tune(config, payload);
+            payload
+        }
+        RuntimeTune::FullRes { prefix, words } => {
+            edit_full_res_runtime_tune_bytes(config, words);
+            prefix.as_slice()
+        }
+    };
+    if let Some(head) = prefix.first_chunk::<PRIMARY_RUNTIME_LEN>() {
         config.set_booster(head[2], head[3], false);
+    }
+    if let Some(smoothing) = prefix.get(SMOOTHING_RUNTIME_OFFSET..LEGACY_RUNTIME_TUNE_LEN) {
+        for (&raw, &field) in smoothing.iter().zip(&SMOOTHING_FIELDS) {
+            config.set_scaled(field, raw.max(1), 10, 0);
+        }
+    }
+}
+
+fn edit_legacy_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
+    if let Some(head) = payload.first_chunk() {
+        config.apply_scaled(head, &PRIMARY_RUNTIME_SPECS);
         let ki = head[1] & 0x0f;
         config.set_scaled(
             wire_slot!(8),
@@ -341,40 +371,35 @@ fn edit_runtime_tune(config: &mut FloatOutBoyConfig, tune: RuntimeTune<'_>) {
             config.apply_scaled(head, &ATR_FILTER_LIMIT_SPECS);
         }
     }
-    if let Some(torque) = tune.torque {
+    let extended = payload.get(EXTENDED_OFFSET..).and_then(<[u8]>::first_chunk);
+    if let Some(torque) = payload
+        .get(PRIMARY_RUNTIME_LEN..)
+        .and_then(<[u8]>::first_chunk)
+    {
         config.apply_scaled(torque, &TORQUE_RUNTIME_SPECS);
-        let on_off = torque[3];
-        let (mul, add) = if tune.extended.is_some() {
+        let (mul, add) = if extended.is_some() {
             (100, 300)
         } else {
             (50, 0)
         };
-        config.set_scaled(wire_slot!(34), on_off & 0x0f, mul, add);
+        config.set_scaled(wire_slot!(34), torque[3] & 0x0f, mul, add);
     }
-    if let Some(brake) = tune.brake {
+    if let Some(brake) = payload.get(BRAKE_OFFSET..).and_then(<[u8]>::first_chunk) {
         config.apply_scaled(brake, &BRAKE_RUNTIME_SPECS);
     }
-    if let Some(extended) = tune.extended {
+    if let Some(extended) = extended {
         config.apply_scaled(extended, &EXTENDED_RUNTIME_SPECS);
         let atr_speeds = extended[1];
         if atr_speeds & 0x0f > 0 && atr_speeds >> 4 > 0 {
             config.apply_scaled(extended, &ATR_SPEED_OVERRIDE_SPECS);
         }
-        if let Some(smoothing) = tune.smoothing {
-            for (&raw, &field) in smoothing.iter().zip(&SMOOTHING_FIELDS) {
-                config.set_scaled(field, raw.max(1), 10, 0);
-            }
-        }
-    }
-    if let Some(full_res) = tune.full_res {
-        edit_full_res_runtime_tune_bytes(config, full_res);
     }
 }
 
 #[cfg(test)]
 fn edit_full_res_runtime_tune(config: &mut FloatOutBoyConfig, payload: &[u8]) {
-    if let Some(full_res) = RuntimeTune::new(payload).full_res {
-        edit_full_res_runtime_tune_bytes(config, full_res);
+    if let RuntimeTune::FullRes { words, .. } = RuntimeTune::new(payload) {
+        edit_full_res_runtime_tune_bytes(config, words);
     }
 }
 
@@ -496,40 +521,42 @@ impl TuneEdit {
 }
 
 #[derive(Clone, Copy)]
-struct RuntimeTune<'a> {
-    primary: Option<&'a [u8; 12]>,
-    torque: Option<&'a [u8; 4]>,
-    brake: Option<&'a [u8; 1]>,
-    extended: Option<&'a [u8; 2]>,
-    smoothing: Option<&'a [u8; 7]>,
-    full_res: Option<&'a FullResTune>,
+enum RuntimeTune<'a> {
+    Legacy(&'a [u8]),
+    FullRes {
+        prefix: &'a [u8; LEGACY_RUNTIME_TUNE_LEN],
+        words: &'a FullResTune,
+    },
 }
 
 impl<'a> RuntimeTune<'a> {
     fn new(payload: &'a [u8]) -> Self {
-        let full_res = payload
-            .get(FULL_RES_RUNTIME_TUNE_OFFSET..)
-            .and_then(|tail| tail.as_chunks::<2>().0.first_chunk());
-        let primary = payload.first_chunk::<12>();
-        let torque = payload.get(12..).and_then(<[u8]>::first_chunk);
-        let brake = payload.get(16..).and_then(<[u8]>::first_chunk);
-        let extended = payload.get(17..).and_then(<[u8]>::first_chunk);
-        let smoothing = payload.get(19..).and_then(<[u8]>::first_chunk);
-        Self {
-            primary,
-            torque,
-            brake,
-            extended,
-            smoothing,
-            full_res,
+        if let Some((prefix, rest)) = payload.split_first_chunk()
+            && let Some(words) = rest.as_chunks::<2>().0.first_chunk()
+        {
+            Self::FullRes { prefix, words }
+        } else {
+            Self::Legacy(payload)
         }
     }
 
     fn zeroes_kp(self) -> bool {
-        if let Some([kp, kp2, ..]) = self.full_res {
-            return i16::from_be_bytes(*kp) <= 0 || i16::from_be_bytes(*kp2) <= 0;
+        match self {
+            Self::Legacy(payload) => payload
+                .first_chunk::<PRIMARY_RUNTIME_LEN>()
+                .is_some_and(|head| head[0] >> 4 == 0),
+            Self::FullRes {
+                words: [kp, kp2, ..],
+                ..
+            } => i16::from_be_bytes(*kp) <= 0 || i16::from_be_bytes(*kp2) <= 0,
         }
-        self.primary.is_some_and(|chunk| chunk[0] >> 4 == 0)
+    }
+
+    fn has_brake(self) -> bool {
+        match self {
+            Self::Legacy(payload) => payload.len() >= EXTENDED_OFFSET,
+            Self::FullRes { .. } => true,
+        }
     }
 }
 
@@ -623,7 +650,7 @@ impl<'s> PermittedEdit<'s, RuntimeTune<'_>> {
     fn apply(self) -> &'s mut FloatOutBoyPackageState {
         let Self(state, tune) = self;
         edit_runtime_tune(&mut state.config, tune);
-        if tune.brake.is_some() {
+        if tune.has_brake() {
             state.beeper.alert(FloatOutBoyBeeperAlert::Long(1));
         }
         state.reconfigure_active_config();
