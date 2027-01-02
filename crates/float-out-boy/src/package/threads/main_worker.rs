@@ -126,7 +126,7 @@ struct MainTickOutputs {
 fn prepare_main_thread_state_tick_at(
     state: &mut FloatOutBoyPackageState,
     firmware: Firmware,
-    input: Option<ControllerInputSnapshot>,
+    input: impl FnOnce() -> Option<ControllerInputSnapshot>,
     sample: &state::MainSample,
     system_time_ticks: SystemInstant,
 ) -> MainTickOutputs {
@@ -165,7 +165,7 @@ pub(super) fn prepare_main_thread_state_tick(
     // so that callback cannot appear to be in the future.
     let system_time_ticks = firmware.clock().now();
     let outputs =
-        prepare_main_thread_state_tick_at(state, firmware, input, sample, system_time_ticks);
+        prepare_main_thread_state_tick_at(state, firmware, || input, sample, system_time_ticks);
     (outputs.alert_level, outputs.audio, outputs.recorder_trigger)
 }
 
@@ -264,9 +264,9 @@ impl FloatOutBoyMainWorker {
         self.freq_check_counter = phase.wrapping_add(1).wrapping_rem(MAIN_FREQ_CHECK_DIVIDER);
         let clock = firmware.clock();
         let effects = shared.main_state.with_mut(&mut self.main_state, |state| {
-            // Sample the owned configuration before draining edits. Commit still
-            // rejects a stale sample or a source changed during the drain.
-            let input = state.sample_controller_input(firmware);
+            // Capture the configured source. Only read it if the command drain leaves
+            // physical input in control, and reject a source changed by that drain.
+            let input = state.controller_sampler(firmware);
             // Pair queued IMU frames with the previous tick before ingesting new inputs.
             shared.try_drain_recorder_queue(state, io);
             let drain_now = clock.now();

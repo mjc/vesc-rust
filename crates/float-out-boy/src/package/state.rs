@@ -1007,18 +1007,17 @@ impl FloatOutBoyPackageState {
         {
             self.update_imu_rate(rate, now, super::imu_callback::ImuRateUpdate::Recalibrate);
         }
-        let _ = shared.imu_to_main.read_with_version(|version, frame| {
-            if let Some(sample) = frame.published() {
-                if version == self.last_imu_version {
-                    // Main can reset outputs between samples. Only a new publication
-                    // may refresh the watchdog or replace Main's attitude.
-                    self.sync_imu_outputs(sample);
-                } else {
-                    self.last_imu_version = version;
+        // Each publication transfers the brake state once. During a timeout Main
+        // advances that state until the IMU produces another sample.
+        let mut cursor = self.last_imu_version;
+        let _ = shared
+            .imu_to_main
+            .read_with_if_updated(&mut cursor, |frame| {
+                if let Some(sample) = frame.published() {
                     self.ingest_imu_telemetry(sample);
                 }
-            }
-        });
+            });
+        self.last_imu_version = cursor;
         (self.imu_filter_frequency != previous).then_some(self.imu_filter_frequency)
     }
 
@@ -1026,10 +1025,6 @@ impl FloatOutBoyPackageState {
         self.imu_timeout
             .record_sample(sample.frame().last_sample_ticks);
         sample.update_attitude(&mut self.all_data_payloads);
-        self.sync_imu_outputs(sample);
-    }
-
-    fn sync_imu_outputs(&mut self, sample: PublishedImu<'_>) {
         let tel = sample.frame();
         sample.update_balance(
             &mut self.all_data_payloads,
@@ -1052,15 +1047,17 @@ impl FloatOutBoyPackageState {
 
     pub(in crate::package) fn refresh_controller_input(
         &mut self,
-        sample: Option<ControllerInputSnapshot>,
+        sample: impl FnOnce() -> Option<ControllerInputSnapshot>,
         now: SystemInstant,
         elapsed_since: impl FnOnce(vescpkg_rs::HighResInstant) -> VescSeconds,
     ) {
-        // Draining commands can change the source or let a sample expire.
-        let raw =
-            sample.and_then(|input| input.fresh_at(self.controller_input_source(), elapsed_since));
-        self.remote_control
-            .refresh_physical_input(raw, now, self.disengage_ticks, &self.config);
+        let source = self.controller_input_source();
+        self.remote_control.refresh_input(
+            || sample()?.fresh_at(source, elapsed_since),
+            now,
+            self.disengage_ticks,
+            &self.config,
+        );
     }
 
     fn controller_input_source(&self) -> Option<ControllerInputSource> {
@@ -1071,12 +1068,15 @@ impl FloatOutBoyPackageState {
         }
     }
 
-    pub(in crate::package) fn sample_controller_input(
+    pub(in crate::package) fn controller_sampler(
         &self,
         firmware: vescpkg_rs::Firmware,
-    ) -> Option<ControllerInputSnapshot> {
-        self.controller_input_source()
-            .map(|source| source.sample(firmware.inputs(), || firmware.clock().high_res_now()))
+    ) -> impl FnOnce() -> Option<ControllerInputSnapshot> + use<> {
+        let source = self.controller_input_source();
+        move || {
+            source
+                .map(|source| source.sample(firmware.inputs(), || firmware.clock().high_res_now()))
+        }
     }
 
     pub(crate) fn record_bms_sample(&mut self, sample: BmsSample) {
@@ -1144,6 +1144,9 @@ impl FloatOutBoyPackageState {
             now,
             frequency_tracker::TRACKING_POLICY,
         );
+        // Seed the effective rate once. Recalibration requests take effect only
+        // when the IMU reports its new filter rate.
+        self.imu_filter_frequency = frequency_tracker::imu_start_frequency(imu_frequency);
         self.update_imu_rate(
             imu_frequency,
             now,
@@ -1158,7 +1161,6 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         update: super::imu_callback::ImuRateUpdate,
     ) {
-        self.imu_filter_frequency = frequency_tracker::imu_start_frequency(configured);
         self.update_imu_events(|events| {
             events.configured_imu_rate = configured;
             events.imu_rate_update = update;

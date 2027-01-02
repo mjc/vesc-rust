@@ -67,7 +67,7 @@ impl FloatOutBoyPackageState {
                 crate::protocol::FloatOutBoyFootpadState::None,
             ));
         self.seed_smoothed_erpm(0.0);
-        self.remote_control.set_move_target_for_test(None);
+        self.remote_control.reset_runtime_vars();
         self.initialize_shared_time_epochs(now);
     }
 
@@ -194,7 +194,7 @@ fn parked_state_for_test(
             vescpkg_rs::Voltage::ZERO,
             crate::protocol::FloatOutBoyFootpadState::None,
         ));
-    state.remote_control.set_move_target_for_test(None);
+    state.remote_control.reset_runtime_vars();
     state.set_disengage_and_brake_ticks_for_test(disengage_ticks, brake_timer_ticks);
     state
 }
@@ -385,7 +385,7 @@ fn parked_flash_predicate_matches_refloat_safety_gates() {
     let mut remote_move = parked_state_for_test(FloatOutBoyRunState::Ready, past, past);
     remote_move
         .remote_control
-        .set_move_target_for_test(Some(vescpkg_rs::Speed::from_kilometers_per_hour(1.0)));
+        .start_physical_move(vescpkg_rs::Speed::from_kilometers_per_hour(1.0));
     assert!(!remote_move.config_can_persist_now(now, false));
     assert!(!remote_move.can_store_backup_now(now, false));
 

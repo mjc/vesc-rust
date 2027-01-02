@@ -272,7 +272,7 @@ impl FloatOutBoyPackageState {
     }
 
     pub(in crate::package) fn remote_move_target_for_test(&self) -> Option<vescpkg_rs::Speed> {
-        self.remote_control.move_target_for_test()
+        self.remote_control.move_target()
     }
 
     /// Apply motor control for the current run state.

@@ -350,6 +350,47 @@ fn disabled_config_applies_when_imu_timeout_stops_running() {
 }
 
 #[test]
+fn repeated_imu_frame_cannot_shorten_the_timeout_brake_hold() {
+    use crate::package::imu_callback::ImuToMainTelemetry;
+    let firmware = FirmwareTest::new();
+    let at = SystemInstant::from_ticks;
+    let mut state = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    state.initialize_imu_timeout(at(0));
+    state
+        .motor_kinematics
+        .motion
+        .configure(Ratio::from_ratio_const(1.0), 1);
+    let (shared, mut perms) = super::FloatOutBoyShared::from_state_with_imu_perms_for_test(state);
+    let frame = ImuToMainTelemetry {
+        published: true,
+        last_sample_ticks: at(10),
+        brake_timer_ticks: at(10),
+        imu_filter_frequency: SampleRate::from_hertz(620.0),
+        ..ImuToMainTelemetry::default()
+    };
+    shared.imu_to_main.write_ref(&mut perms.imu_tx, &frame);
+    shared.with_state_mut(|state| {
+        let mut tick = |now, speed| {
+            state.refresh_imu_telemetry(&shared, None, at(now));
+            state
+                .motor_kinematics
+                .motion
+                .record(speed, VescSeconds::from_seconds(0.002));
+            let _ = state.check_imu_timeout(firmware.motor(), at(now));
+        };
+        tick(10, Rpm::ZERO);
+        tick(15_000, Rpm::from_revolutions_per_minute(5_000.0));
+        assert_eq!(firmware.brake_current_command_count(), 1);
+        tick(15_020, Rpm::ZERO);
+        tick(25_000, Rpm::ZERO);
+        assert_eq!(firmware.current_command_count(), 0);
+        tick(25_001, Rpm::ZERO);
+        assert_eq!(firmware.current_command_count(), 1);
+        assert_f32_eq!(firmware.commanded_current().current().as_amps(), 0.0);
+    });
+}
+
+#[test]
 fn imu_timeout_while_running_commands_motor_stop_and_idle_brake() {
     {
         let stationary = FirmwareTest::new();
@@ -851,8 +892,12 @@ fn controller_input_selects_connected_uart_or_ppm_and_applies_deadband_like_floa
             ));
         });
 
-        let sample = state.sample_controller_input(*firmware.firmware());
-        state.refresh_controller_input(sample, SystemInstant::from_ticks(0), |_| VescSeconds::ZERO);
+        let sample = state.controller_sampler(*firmware.firmware())();
+        state.refresh_controller_input(
+            || sample,
+            SystemInstant::from_ticks(0),
+            |_| VescSeconds::ZERO,
+        );
 
         let actual = state.remote_control.input().as_ratio();
         assert!(
@@ -879,8 +924,12 @@ fn controller_input_selects_connected_uart_or_ppm_and_applies_deadband_like_floa
             ));
         });
 
-        let sample = state.sample_controller_input(*firmware.firmware());
-        state.refresh_controller_input(sample, SystemInstant::from_ticks(0), |_| VescSeconds::ZERO);
+        let sample = state.controller_sampler(*firmware.firmware())();
+        state.refresh_controller_input(
+            || sample,
+            SystemInstant::from_ticks(0),
+            |_| VescSeconds::ZERO,
+        );
 
         assert!(state.remote_control.input().as_ratio().abs() < f32::EPSILON);
     }
@@ -900,8 +949,12 @@ fn controller_input_fails_closed_when_the_selected_optional_slot_is_absent() {
             ));
         });
 
-        let sample = state.sample_controller_input(*firmware.firmware());
-        state.refresh_controller_input(sample, SystemInstant::from_ticks(0), |_| VescSeconds::ZERO);
+        let sample = state.controller_sampler(*firmware.firmware())();
+        state.refresh_controller_input(
+            || sample,
+            SystemInstant::from_ticks(0),
+            |_| VescSeconds::ZERO,
+        );
 
         assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
     }
@@ -921,7 +974,7 @@ fn controller_input_discards_a_sample_when_its_configured_source_changes() {
         .set_input(SignedRatio::from_ratio_const(0.8));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
     let sample = super::remote_control::ControllerInputSnapshot::sample_with(
         super::remote_control::ControllerInputSource::Remote,
@@ -934,7 +987,7 @@ fn controller_input_discards_a_sample_when_its_configured_source_changes() {
         || vescpkg_rs::HighResInstant::from_ticks(0),
     );
     assert!(state.remote_control.input().as_ratio() > 0.0);
-    assert!(state.remote_control.move_target_for_test().is_some());
+    assert!(state.remote_control.move_target().is_some());
 
     edit_config(&mut state, |config| {
         assert!(config.set(
@@ -943,12 +996,14 @@ fn controller_input_discards_a_sample_when_its_configured_source_changes() {
         ));
     });
 
-    state.refresh_controller_input(Some(sample), SystemInstant::from_ticks(0), |_| {
-        VescSeconds::ZERO
-    });
+    state.refresh_controller_input(
+        || Some(sample),
+        SystemInstant::from_ticks(0),
+        |_| VescSeconds::ZERO,
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]
@@ -970,18 +1025,20 @@ fn controller_input_sample_that_ages_past_timeout_before_commit_is_discarded() {
         .set_input(SignedRatio::from_ratio_const(0.6));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
     let sampled_at = u32::MAX - 100;
     firmware.set_timer_ticks(sampled_at);
-    let sample = state.sample_controller_input(*firmware.firmware());
+    let sample = state.controller_sampler(*firmware.firmware())();
     firmware.set_timer_ticks(100);
-    state.refresh_controller_input(sample, firmware.clock().now(), |at| {
-        firmware.clock().high_res_elapsed_since(at)
-    });
+    state.refresh_controller_input(
+        || sample,
+        firmware.clock().now(),
+        |at| firmware.clock().high_res_elapsed_since(at),
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]
@@ -1005,19 +1062,21 @@ fn controller_input_expires_when_the_system_timestamp_stalls_between_real_ticks(
         .set_input(SignedRatio::from_ratio_const(0.6));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
-    let sample = state.sample_controller_input(*firmware.firmware());
+    let sample = state.controller_sampler(*firmware.firmware())();
     let system_timestamp = firmware.clock().now();
     firmware.set_timer_ticks(1_100);
     assert_eq!(firmware.clock().now(), system_timestamp);
 
-    state.refresh_controller_input(sample, firmware.clock().now(), |at| {
-        firmware.clock().high_res_elapsed_since(at)
-    });
+    state.refresh_controller_input(
+        || sample,
+        firmware.clock().now(),
+        |at| firmware.clock().high_res_elapsed_since(at),
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]
@@ -1039,15 +1098,17 @@ fn controller_input_sample_expires_at_the_exact_half_second_boundary() {
         .set_input(SignedRatio::from_ratio_const(0.6));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
-    let sample = state.sample_controller_input(*firmware.firmware());
-    state.refresh_controller_input(sample, SystemInstant::from_ticks(2), |_| {
-        VescSeconds::from_seconds(0.0002)
-    });
+    let sample = state.controller_sampler(*firmware.firmware())();
+    state.refresh_controller_input(
+        || sample,
+        SystemInstant::from_ticks(2),
+        |_| VescSeconds::from_seconds(0.0002),
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]
@@ -1071,16 +1132,18 @@ fn controller_ppm_age_truncation_cannot_keep_input_after_the_timeout() {
         .set_input(SignedRatio::from_ratio_const(0.6));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
-    let sample = state.sample_controller_input(*firmware.firmware());
+    let sample = state.controller_sampler(*firmware.firmware())();
     firmware.set_timer_ticks(200);
-    state.refresh_controller_input(sample, firmware.clock().now(), |at| {
-        firmware.clock().high_res_elapsed_since(at)
-    });
+    state.refresh_controller_input(
+        || sample,
+        firmware.clock().now(),
+        |at| firmware.clock().high_res_elapsed_since(at),
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]
@@ -1097,7 +1160,7 @@ fn controller_input_sub_tick_age_rounding_cannot_accept_an_expired_sample() {
         .set_input(SignedRatio::from_ratio_const(0.6));
     state
         .remote_control
-        .set_move_target_for_test(Some(Speed::from_kilometers_per_hour(5.0)));
+        .start_physical_move(Speed::from_kilometers_per_hour(5.0));
 
     let sample = super::remote_control::ControllerInputSnapshot::sample_with(
         super::remote_control::ControllerInputSource::Remote,
@@ -1109,12 +1172,14 @@ fn controller_input_sub_tick_age_rounding_cannot_accept_an_expired_sample() {
         },
         || vescpkg_rs::HighResInstant::from_ticks(0),
     );
-    state.refresh_controller_input(Some(sample), SystemInstant::from_ticks(0), |_| {
-        VescSeconds::from_seconds(0.00008)
-    });
+    state.refresh_controller_input(
+        || Some(sample),
+        SystemInstant::from_ticks(0),
+        |_| VescSeconds::from_seconds(0.00008),
+    );
 
     assert_f32_eq!(state.remote_control.input().as_ratio(), 0.0);
-    assert_eq!(state.remote_control.move_target_for_test(), None);
+    assert_eq!(state.remote_control.move_target(), None);
 }
 
 #[test]

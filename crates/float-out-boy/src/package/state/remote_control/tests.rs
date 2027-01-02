@@ -13,12 +13,11 @@ impl RemoteControlState {
         self.input = input;
     }
 
-    pub(in crate::package::state) fn move_target_for_test(self) -> Option<Speed> {
-        self.move_target
-    }
-
-    pub(in crate::package::state) fn set_move_target_for_test(&mut self, target: Option<Speed>) {
-        self.move_target = target;
+    pub(in crate::package::state) fn start_physical_move(&mut self, target: Speed) {
+        self.motion = super::RemoteMotion::Physical {
+            idle_epoch: SystemInstant::from_ticks(0),
+            target,
+        };
     }
 }
 
@@ -355,8 +354,8 @@ fn unified_remote_command_normalizes_signed_endpoints_and_ignores_minus_128() {
         Speed::ZERO,
         VescSeconds::from_seconds(0.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(35_002),
         SystemInstant::from_ticks(0),
         &config,
@@ -376,7 +375,7 @@ fn command_move_requires_strict_two_second_disengage_grace() {
         Speed::from_kilometers_per_hour(8.0),
         &remote_packet(127),
     ));
-    assert_eq!(remote_control.move_target, None);
+    assert_eq!(remote_control.move_target(), None);
     assert!(handle_packet(
         &mut remote_control,
         SystemInstant::from_ticks(21_001),
@@ -385,7 +384,7 @@ fn command_move_requires_strict_two_second_disengage_grace() {
         &remote_packet(127),
     ));
     assert_eq!(
-        remote_control.move_target,
+        remote_control.move_target(),
         Some(Speed::from_kilometers_per_hour(8.0))
     );
 }
@@ -401,7 +400,7 @@ fn command_move_uses_five_kph_default_when_configured_limit_is_zero() {
         &remote_packet(127),
     ));
     assert_eq!(
-        remote_control.move_target,
+        remote_control.move_target(),
         Some(Speed::from_kilometers_per_hour(5.0))
     );
 }
@@ -424,20 +423,25 @@ fn command_input_owns_remote_through_the_exact_half_second_boundary() {
         Speed::ZERO,
         VescSeconds::from_seconds(0.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(-1.0)),
+    remote_control.refresh_input(
+        || panic!("active command should skip physical sampling"),
         SystemInstant::from_ticks(35_001),
         SystemInstant::from_ticks(0),
         &config,
     );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
-    remote_control.refresh_physical_input(
-        Some(physical_input(-1.0)),
+    assert_eq!(
+        remote_control.move_target(),
+        Some(Speed::from_kilometers_per_hour(5.0))
+    );
+    remote_control.refresh_input(
+        || Some(physical_input(-1.0)),
         SystemInstant::from_ticks(35_002),
         SystemInstant::from_ticks(0),
         &config,
     );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(-1.0));
+    assert_eq!(remote_control.move_target(), None);
 }
 
 #[test]
@@ -449,8 +453,8 @@ fn physical_remote_applies_deadband_and_tilt_inversion_but_not_move_inversion() 
         Speed::from_kilometers_per_hour(8.0),
         VescSeconds::from_seconds(2.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(0.6)),
+    remote_control.refresh_input(
+        || Some(physical_input(0.6)),
         SystemInstant::from_ticks(30_001),
         SystemInstant::from_ticks(0),
         &config,
@@ -459,7 +463,7 @@ fn physical_remote_applies_deadband_and_tilt_inversion_but_not_move_inversion() 
     assert!((remote_control.input().as_ratio() + 0.5).abs() < 0.000_001);
     assert!(
         (remote_control
-            .move_target
+            .move_target()
             .expect("physical move target")
             .as_kilometers_per_hour()
             - 4.0)
@@ -478,22 +482,22 @@ fn physical_move_uses_the_configured_strict_disengage_grace_boundary() {
         Speed::from_kilometers_per_hour(7.0),
         VescSeconds::from_seconds(10.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(101_000),
         disengage,
         &config,
     );
-    assert_eq!(remote_control.move_target, None);
+    assert_eq!(remote_control.move_target(), None);
 
-    remote_control.refresh_physical_input(
-        Some(physical_input(1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(101_001),
         disengage,
         &config,
     );
     assert_eq!(
-        remote_control.move_target,
+        remote_control.move_target(),
         Some(Speed::from_kilometers_per_hour(7.0))
     );
 }
@@ -508,24 +512,24 @@ fn physical_move_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
     );
     for (now, disengage_epoch) in [(100, 105), (u32::MAX - 2, 5)] {
         let mut remote_control = RemoteControlState::default();
-        remote_control.refresh_physical_input(
-            Some(physical_input(1.0)),
+        remote_control.refresh_input(
+            || Some(physical_input(1.0)),
             SystemInstant::from_ticks(now),
             SystemInstant::from_ticks(disengage_epoch),
             &config,
         );
-        assert_eq!(remote_control.move_target, None);
+        assert_eq!(remote_control.move_target(), None);
     }
 
     let mut post_rollover = RemoteControlState::default();
-    post_rollover.refresh_physical_input(
-        Some(physical_input(1.0)),
+    post_rollover.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(25_000),
         SystemInstant::from_ticks(u32::MAX - 2),
         &config,
     );
     assert_eq!(
-        post_rollover.move_target,
+        post_rollover.move_target(),
         Some(Speed::from_kilometers_per_hour(5.0))
     );
 }
@@ -547,15 +551,15 @@ fn command_priority_timeout_uses_wrapping_system_ticks() {
         Speed::ZERO,
         VescSeconds::from_seconds(0.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(-1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(-1.0)),
         SystemInstant::from_ticks(3_999),
         SystemInstant::from_ticks(0),
         &config,
     );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(1.0));
-    remote_control.refresh_physical_input(
-        Some(physical_input(-1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(-1.0)),
         SystemInstant::from_ticks(4_000),
         SystemInstant::from_ticks(0),
         &config,
@@ -572,26 +576,26 @@ fn physical_remote_neutral_holds_zero_speed_through_one_second_then_releases() {
         Speed::from_kilometers_per_hour(5.0),
         VescSeconds::from_seconds(2.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(30_001),
         SystemInstant::from_ticks(0),
         &config,
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(0.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(0.0)),
         SystemInstant::from_ticks(40_001),
         SystemInstant::from_ticks(0),
         &config,
     );
-    assert_eq!(remote_control.move_target, Some(Speed::ZERO));
-    remote_control.refresh_physical_input(
-        Some(physical_input(0.0)),
+    assert_eq!(remote_control.move_target(), Some(Speed::ZERO));
+    remote_control.refresh_input(
+        || Some(physical_input(0.0)),
         SystemInstant::from_ticks(40_002),
         SystemInstant::from_ticks(0),
         &config,
     );
-    assert_eq!(remote_control.move_target, None);
+    assert_eq!(remote_control.move_target(), None);
 }
 
 #[test]
@@ -603,20 +607,20 @@ fn stale_physical_remote_clears_tilt_and_move_immediately() {
         Speed::from_kilometers_per_hour(5.0),
         VescSeconds::from_seconds(2.0),
     );
-    remote_control.refresh_physical_input(
-        Some(physical_input(1.0)),
+    remote_control.refresh_input(
+        || Some(physical_input(1.0)),
         SystemInstant::from_ticks(30_001),
         SystemInstant::from_ticks(0),
         &config,
     );
-    remote_control.refresh_physical_input(
-        None,
+    remote_control.refresh_input(
+        || None,
         SystemInstant::from_ticks(30_002),
         SystemInstant::from_ticks(0),
         &config,
     );
     assert_eq!(remote_control.input(), SignedRatio::from_ratio_const(0.0));
-    assert_eq!(remote_control.move_target, None);
+    assert_eq!(remote_control.move_target(), None);
 }
 
 #[test]
@@ -636,8 +640,8 @@ fn physical_refresh_keeps_remote_command_when_its_tick_is_stale() {
         Speed::ZERO,
         VescSeconds::from_seconds(2.0),
     );
-    remote_control.refresh_physical_input(
-        None,
+    remote_control.refresh_input(
+        || None,
         SystemInstant::from_ticks(35_000),
         SystemInstant::from_ticks(0),
         &config,
@@ -682,7 +686,7 @@ fn remote_command_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
             Speed::from_kilometers_per_hour(5.0),
             &[127],
         ));
-        assert_eq!(remote_control.move_target, None);
+        assert_eq!(remote_control.move_target(), None);
     }
 
     let mut post_rollover = RemoteControlState::default();
@@ -693,7 +697,7 @@ fn remote_command_preceding_disengage_epoch_keeps_move_grace_across_rollover() {
         &[127],
     ));
     assert_eq!(
-        post_rollover.move_target,
+        post_rollover.move_target(),
         Some(Speed::from_kilometers_per_hour(5.0))
     );
 }
@@ -715,10 +719,10 @@ fn refloat_command_range_respects_grace_and_speed_limit_across_tick_wrap() {
                     let ratio = f32::from(value) / 127.0;
                     assert!((remote.input().as_ratio() - ratio).abs() < 1e-6);
                     if elapsed <= 20_000 {
-                        assert_eq!(remote.move_target, None);
+                        assert_eq!(remote.move_target(), None);
                     } else {
                         let expected = ratio * if limit == 0.0 { 5.0 } else { limit };
-                        let actual = remote.move_target.unwrap().as_kilometers_per_hour();
+                        let actual = remote.move_target().unwrap().as_kilometers_per_hour();
                         assert!((actual - expected).abs() < 2e-6);
                     }
                 }
