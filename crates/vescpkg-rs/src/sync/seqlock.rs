@@ -247,7 +247,10 @@ impl SeqlockCore {
         // odd, advancing by `(seq & 1) + 1` ensures the next write still enters
         // on an odd sequence number and restores even parity on completion.
         let odd = seq.wrapping_add(seq & 1).wrapping_add(1);
-        self.seq.store(odd, Ordering::Relaxed);
+        // Reserve 1 for an unwritten lock, including after the counter wraps.
+        // Readers only use the parity of an in-progress write. The original
+        // odd value still determines the next committed generation.
+        self.seq.store(odd | 2, Ordering::Relaxed);
         fence(Ordering::Release);
         odd
     }
@@ -339,10 +342,11 @@ impl SeqlockCore {
         load: unsafe fn(*const (), *mut ()),
     ) -> Result<Option<u32>, ReadContended> {
         for _ in 0..MAX_READ_ATTEMPTS {
-            if let Some(seq1) = self.begin_read() {
-                if seq1 == known_seq {
-                    return Ok(None);
-                }
+            let seq1 = self.sequence();
+            if seq1 == known_seq {
+                return Ok(None);
+            }
+            if seq1 & 1 == 0 {
                 // SAFETY: Caller guarantees `load(storage, dst)` is valid to
                 // invoke repeatedly with `storage` and `dst` live for this call.
                 unsafe { load(storage, dst) };
@@ -434,6 +438,26 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
             Self {
                 core: SeqlockCore::new_with_seq(0),
                 storage: T::new_storage(&initial),
+                _tag: PhantomData,
+            },
+            WriterPerm(PhantomData),
+        )
+    }
+
+    /// Create a new `Seqlock` in its initial unwritten state (`seq = 1`)
+    /// alongside its unique [`WriterPerm`].
+    ///
+    /// Until the first write commits, [`Self::read_into_uninit_checked`]
+    /// returns `Ok(None)` and other read methods return `None`.
+    #[must_use]
+    pub fn new_unwritten() -> (Self, WriterPerm<Tag>)
+    where
+        T: Default,
+    {
+        (
+            Self {
+                core: SeqlockCore::new_with_seq(1),
+                storage: T::new_storage(&T::default()),
                 _tag: PhantomData,
             },
             WriterPerm(PhantomData),
@@ -625,6 +649,26 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
         true
     }
 
+    /// Read into caller-owned scratch, retrying up to eight times on
+    /// overlapping writes.
+    ///
+    /// Returns `Ok(None)` until the first publication. Only `Ok(Some(value))`
+    /// guarantees initialized scratch contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadContended`] if every attempt overlaps a write.
+    #[inline]
+    pub fn read_into_uninit_checked<'a>(
+        &self,
+        out: &'a mut MaybeUninit<T>,
+    ) -> Result<Option<&'a mut T>, ReadContended> {
+        // Only even sequences commit, so the initial cursor only yields `Ok(None)`
+        // when the lock is still in its initial unwritten state.
+        self.read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), out)
+            .map(|snapshot| snapshot.map(|(_, value)| value))
+    }
+
     /// Read into caller-owned scratch, retrying up to eight times.
     ///
     /// Returns a private, mutable snapshot only on success. On failure the
@@ -633,10 +677,7 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
     #[must_use]
     #[inline]
     pub fn read_into_uninit<'a>(&self, out: &'a mut MaybeUninit<T>) -> Option<&'a mut T> {
-        // Only even sequences commit, so an odd cursor always requests a read.
-        self.read_snapshot(SeqlockVersion::<Tag>::UNINITIALIZED.raw(), out)
-            .ok()?
-            .map(|(_, value)| value)
+        self.read_into_uninit_checked(out).ok()?
     }
 
     // Keep the retry loop shared, but let each caller discard the version or
@@ -743,8 +784,8 @@ impl<T: SeqlockField, Tag> Seqlock<T, Tag> {
 
     /// Return the current sequence number (`Ordering::Acquire`).
     ///
-    /// Even values indicate a quiescent snapshot; odd values indicate an active
-    /// write.
+    /// Even values indicate a quiescent snapshot, 1 means unwritten, and
+    /// other odd values indicate a write in progress.
     #[must_use]
     pub fn sequence(&self) -> u32 {
         self.core.sequence()
@@ -1944,5 +1985,32 @@ mod tests {
         assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v * 2), Some(50));
         assert_eq!(cursor, v2);
         assert_eq!(lock.read_with_if_updated(&mut cursor, |v| *v * 2), None);
+    }
+
+    #[test]
+    fn unwritten_is_distinct_from_a_write_even_after_wrap() {
+        let (lock, mut writer) = Seqlock::<u32, VersionTag>::new_unwritten();
+        let mut slot = core::mem::MaybeUninit::uninit();
+        assert_eq!(lock.read_into_uninit_checked(&mut slot), Ok(None));
+        lock.write(&mut writer, 7);
+        assert_eq!(
+            lock.read_into_uninit_checked(&mut slot).unwrap().copied(),
+            Some(7)
+        );
+
+        lock.core.seq.store(u32::MAX - 1, Ordering::Release);
+        lock.write(&mut writer, 8);
+        assert_eq!(lock.sequence(), 0);
+        assert_eq!(
+            lock.read_into_uninit_checked(&mut slot).unwrap().copied(),
+            Some(8)
+        );
+
+        let odd = lock.core.begin_publish();
+        assert_eq!(
+            lock.read_into_uninit_checked(&mut slot),
+            Err(super::ReadContended)
+        );
+        assert_eq!(lock.core.end_publish(odd), 2);
     }
 }
