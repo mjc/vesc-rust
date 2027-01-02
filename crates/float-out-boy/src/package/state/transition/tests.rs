@@ -116,3 +116,197 @@ fn state_transition_records_requested_stop_conditions_as_ready() {
         assert_eq!(output.stop_condition(), condition);
     }
 }
+
+use FloatOutBoyBeepReason as Reason;
+use FloatOutBoyBeeperAlert as Alert;
+use FloatOutBoySetpointAdjustment as Adjustment;
+
+fn protective_state(mode: FloatOutBoyMode, duty: f32) -> FloatOutBoyPackageState {
+    use crate::config::FloatOutBoyConfigImage as Field;
+
+    let mut state = FloatOutBoyPackageState::default();
+    state.config.edit_via_wire(|editor| {
+        assert!(editor.set(Field::DUTY_PUSHBACK_ANGLE_FIELD, Angle::from_degrees(6.0)));
+        assert!(editor.set(
+            Field::DUTY_PUSHBACK_THRESHOLD_FIELD,
+            Ratio::from_ratio_const(0.8),
+        ));
+        assert!(editor.set(
+            Field::HIGH_VOLTAGE_PUSHBACK_ANGLE_FIELD,
+            Angle::from_degrees(7.0),
+        ));
+        assert!(editor.set(
+            Field::LOW_VOLTAGE_PUSHBACK_ANGLE_FIELD,
+            Angle::from_degrees(9.0),
+        ));
+        assert!(editor.set(
+            Field::LOW_VOLTAGE_THRESHOLD_FIELD,
+            Voltage::from_volts(60.0),
+        ));
+        assert!(editor.set(
+            Field::SPEED_PUSHBACK_THRESHOLD_FIELD,
+            vescpkg_rs::WireByte::new(20),
+        ));
+    });
+    state.motor_config.mosfet_temperature_limit_start =
+        vescpkg_rs::TemperatureLimitStart::new(Temperature::from_degrees_celsius(85.0));
+    state.motor_config.motor_temperature_limit_start =
+        vescpkg_rs::TemperatureLimitStart::new(Temperature::from_degrees_celsius(95.0));
+    state.all_data_payloads.ride_state = running_normal().with_mode(mode);
+    state.all_data_payloads.duty_cycle = vescpkg_rs::DutyCycle::new(SignedRatio::clamped(duty));
+    state
+}
+
+fn protective_tick(mode: FloatOutBoyMode, adjustment: Adjustment, motor_erpm: f32) -> ControlTick {
+    ControlTick {
+        ride_state: running_normal()
+            .with_mode(mode)
+            .with_setpoint_adjustment(adjustment),
+        beep_reason: FloatOutBoyBeepReason::Sensors,
+        beeper_alert: Some(FloatOutBoyBeeperAlert::Short(1)),
+        startup_became_ready: false,
+        balance_pitch: Angle::ZERO,
+        imu_pitch: Angle::ZERO,
+        imu_roll: Angle::ZERO,
+        motor_erpm: Rpm::from_revolutions_per_minute(motor_erpm),
+        footpad: FloatOutBoyFootpadState::Both,
+    }
+}
+
+fn snapshot_with_temps(mosfet_c: f32, motor_c: f32) -> MotorRuntimeSnapshot {
+    let telemetry = vescpkg_rs::test_support::FirmwareTest::new().with_temperatures(
+        vescpkg_rs::MosfetTemperature::new(Temperature::from_degrees_celsius(mosfet_c)),
+        vescpkg_rs::MotorTemperature::new(Temperature::from_degrees_celsius(motor_c)),
+    );
+    super::super::motor_runtime::snapshot_motor_runtime(telemetry.telemetry())
+}
+
+fn voltage_status(volts: f32, bms_faults: BmsFaults) -> VoltageStatus {
+    VoltageStatus {
+        high_voltage_threshold: Voltage::from_volts(75.0),
+        battery_voltage: Voltage::from_volts(volts),
+        bms_faults,
+    }
+}
+
+#[test]
+fn protective_warning_outcomes_distinguish_hold_from_zero_target() {
+    let held = Angle::from_degrees(4.5);
+    let telemetry = snapshot_with_temps(25.0, 25.0);
+    let mut state = protective_state(FloatOutBoyMode::Normal, 0.2);
+    state.runtime_board_setpoint = held;
+    state.high_voltage_ticks = SystemInstant::from_ticks(1_000);
+    state.all_data_payloads.currents = super::super::FloatOutBoyRealtimeMotorCurrents::new(
+        vescpkg_rs::MotorCurrent::default(),
+        vescpkg_rs::DirectionalMotorCurrent::new(Current::from_amps(40.0)),
+        vescpkg_rs::DirectionalMotorCurrent::default(),
+        vescpkg_rs::BatteryCurrent::default(),
+    );
+    for (volts, reason, expected) in [
+        (75.5, Reason::HighVoltage, held),
+        (59.0, Reason::LowVoltage, Angle::ZERO),
+    ] {
+        let mut phase = protective_tick(FloatOutBoyMode::Normal, Adjustment::PushbackDuty, 500.0);
+        let voltage = voltage_status(volts, BmsFaults::empty());
+        let target = protective_setpoint(
+            &state,
+            &telemetry,
+            &phase,
+            SystemInstant::from_ticks(6_000),
+            voltage,
+        )
+        .apply(&mut phase);
+        assert_eq!(target, expected);
+        assert_eq!(phase.ride_state.setpoint_adjustment(), Adjustment::None);
+        assert_eq!(phase.beep_reason, reason);
+        assert_eq!(phase.beeper_alert, Some(Alert::Short(3)));
+    }
+}
+
+#[test]
+fn protective_duty_preserves_alert_and_flywheel_adjustment() {
+    let telemetry = snapshot_with_temps(25.0, 25.0);
+    let voltage = voltage_status(76.5, BmsFaults::CONNECTION | BmsFaults::CELL_OVER_VOLTAGE);
+    for (mode, rpm, angle, expected) in [
+        (
+            FloatOutBoyMode::Flywheel,
+            -500.0,
+            -6.0,
+            Adjustment::PushbackSpeed,
+        ),
+        (
+            FloatOutBoyMode::Normal,
+            500.0,
+            6.0,
+            Adjustment::PushbackDuty,
+        ),
+    ] {
+        let state = protective_state(mode, 0.9);
+        let mut phase = protective_tick(mode, Adjustment::PushbackSpeed, rpm);
+        let target = protective_setpoint(
+            &state,
+            &telemetry,
+            &phase,
+            SystemInstant::from_ticks(1_000),
+            voltage,
+        )
+        .apply(&mut phase);
+        assert_eq!(target, Angle::from_degrees(angle));
+        assert_eq!(phase.ride_state.setpoint_adjustment(), expected);
+        assert_eq!(phase.beep_reason, Reason::Sensors);
+        assert_eq!(phase.beeper_alert, Some(Alert::Short(1)));
+    }
+}
+
+#[test]
+fn temperature_warning_precedes_motor_and_cell_faults_at_the_tiltback_boundary() {
+    let mut state = protective_state(FloatOutBoyMode::Normal, 0.0);
+    state.runtime_board_setpoint = Angle::from_degrees(-3.5);
+    let voltage = voltage_status(65.0, BmsFaults::CELL_OVER_TEMPERATURE);
+    for (fet, expected, angle) in [
+        (83.0, Adjustment::None, -3.5),
+        (83.1, Adjustment::PushbackTemperature, -9.0),
+    ] {
+        let telemetry = snapshot_with_temps(fet, 99.0);
+        let mut phase = protective_tick(FloatOutBoyMode::Normal, Adjustment::PushbackSpeed, -500.0);
+        let target = protective_setpoint(
+            &state,
+            &telemetry,
+            &phase,
+            SystemInstant::from_ticks(0),
+            voltage,
+        )
+        .apply(&mut phase);
+        assert_eq!(target, Angle::from_degrees(angle));
+        assert_eq!(phase.ride_state.setpoint_adjustment(), expected);
+        assert_eq!(phase.beep_reason, Reason::TempFet);
+        assert_eq!(phase.beeper_alert, Some(Alert::Long(3)));
+    }
+}
+
+#[test]
+fn speed_and_clear_preserve_existing_alert() {
+    let mut state = protective_state(FloatOutBoyMode::Normal, 0.2);
+    let telemetry = snapshot_with_temps(25.0, 25.0);
+    let voltage = voltage_status(65.0, BmsFaults::empty());
+    for (speed, adjustment, reason, angle) in [
+        (-25.0, Adjustment::PushbackSpeed, Reason::Speed, -6.0),
+        (0.0, Adjustment::None, Reason::Sensors, 0.0),
+    ] {
+        state.all_data_payloads.vehicle_speed =
+            vescpkg_rs::VehicleSpeed::new(vescpkg_rs::Speed::from_kilometers_per_hour(speed));
+        let mut phase = protective_tick(FloatOutBoyMode::Normal, Adjustment::PushbackDuty, 500.0);
+        let target = protective_setpoint(
+            &state,
+            &telemetry,
+            &phase,
+            SystemInstant::from_ticks(0),
+            voltage,
+        )
+        .apply(&mut phase);
+        assert_eq!(target, Angle::from_degrees(angle));
+        assert_eq!(phase.ride_state.setpoint_adjustment(), adjustment);
+        assert_eq!(phase.beep_reason, reason);
+        assert_eq!(phase.beeper_alert, Some(Alert::Short(1)));
+    }
+}

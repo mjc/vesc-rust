@@ -153,6 +153,7 @@ fn booster_tune_command_updates_config_and_side_effects() {
 
     let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
     state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::INITIAL;
+    state.active_config_dirty = false;
     assert!(state.apply_tune_edit(
         &TuneEdit::Booster([0xA3, 0x04, 0x21, 0xF2]),
         vescpkg_rs::SystemInstant::from_ticks(1),
@@ -160,6 +161,52 @@ fn booster_tune_command_updates_config_and_side_effects() {
     assert_eq!(state.imu_cfg_ver, vescpkg_rs::SeqlockVersion::UNINITIALIZED);
     assert!(state.active_config_dirty);
     assert_f32_eq!(state.config.balance().booster_angle().as_degrees(), 8.0);
+}
+
+#[test]
+fn tune_commands_invalidate_expected_config_snapshots() {
+    use crate::package::test_support::board;
+    use crate::protocol::{FloatOutBoyMode, FloatOutBoyRunState};
+    use vescpkg_rs::{SeqlockVersion, SystemInstant};
+
+    let now = SystemInstant::from_ticks(1);
+
+    let mut tilt = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    tilt.imu_cfg_ver = SeqlockVersion::INITIAL;
+    tilt.active_config_dirty = false;
+    let edit = TuneEdit::decode_tilt(&[1, 15, 85, 25, 30]).unwrap();
+    assert!(tilt.apply_tune_edit(&edit, now));
+    assert_eq!(tilt.imu_cfg_ver, SeqlockVersion::INITIAL);
+    assert!(tilt.active_config_dirty);
+
+    let mut other = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    other.imu_cfg_ver = SeqlockVersion::INITIAL;
+    other.active_config_dirty = false;
+    let edit = TuneEdit::decode_other(&[0xFE, 25, 20, 15, 25, 7, 110, 30, 20, 25, 35, 40]).unwrap();
+    assert!(other.apply_tune_edit(&edit, now));
+    assert_eq!(other.imu_cfg_ver, SeqlockVersion::UNINITIALIZED);
+    assert!(other.active_config_dirty);
+
+    let mut defaults = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    defaults.imu_cfg_ver = SeqlockVersion::INITIAL;
+    defaults.active_config_dirty = false;
+    assert!(defaults.apply_tune_edit(&TuneEdit::Defaults, now));
+    assert_eq!(defaults.imu_cfg_ver, SeqlockVersion::UNINITIALIZED);
+    assert!(defaults.active_config_dirty);
+
+    let mut runtime = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    runtime.imu_cfg_ver = SeqlockVersion::INITIAL;
+    runtime.active_config_dirty = false;
+    assert!(runtime.apply_runtime_tune(&[0x12; 16], now));
+    assert_eq!(runtime.imu_cfg_ver, SeqlockVersion::UNINITIALIZED);
+    assert!(runtime.active_config_dirty);
+
+    let mut rejected = board(FloatOutBoyRunState::Running, FloatOutBoyMode::Normal);
+    rejected.imu_cfg_ver = SeqlockVersion::INITIAL;
+    rejected.active_config_dirty = false;
+    assert!(!rejected.apply_tune_edit(&TuneEdit::Defaults, now));
+    assert_eq!(rejected.imu_cfg_ver, SeqlockVersion::INITIAL);
+    assert!(!rejected.active_config_dirty);
 }
 
 #[test]

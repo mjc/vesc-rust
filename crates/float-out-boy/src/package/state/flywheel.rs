@@ -243,7 +243,7 @@ impl FloatOutBoyPackageState {
     pub(super) fn prepare_flywheel_restore(&mut self) {
         self.beeper.on(true);
         self.flywheel.deactivate();
-        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+        self.invalidate_imu_config();
     }
 
     pub(super) fn runtime_duty_pushback_threshold(&self) -> Ratio {

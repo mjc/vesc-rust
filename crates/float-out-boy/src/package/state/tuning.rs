@@ -574,25 +574,20 @@ impl<'s> NormalConfigTarget<'s> {
                 speed_pushback,
             } => {
                 let state = self.into_state();
-                edit_tilt_tune(&mut state.config, core, *speed_pushback);
+                edit_tilt_tune(state.active_config_mut(), core, *speed_pushback);
                 state.beeper.alert(FloatOutBoyBeeperAlert::Short(3));
-                state.active_config_dirty = true;
                 return Some(());
             }
             TuneEdit::Booster(bytes) => {
                 let state = self.into_state();
-                edit_booster_tune(&mut state.config, *bytes);
-                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+                edit_booster_tune(state.control_config_mut(), *bytes);
                 state.beeper.alert(FloatOutBoyBeeperAlert::Short(1));
-                state.active_config_dirty = true;
                 return Some(());
             }
             TuneEdit::Other { core, input } => {
                 let state = self.into_state();
-                edit_other_tune(&mut state.config, core, *input);
                 // TuneEdit::Other also writes brake current and parking mode.
-                state.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-                state.active_config_dirty = true;
+                edit_other_tune(state.control_config_mut(), core, *input);
                 state.beeper.set_enabled(state.config.beeper_enabled());
                 state
             }

@@ -1630,3 +1630,30 @@ fn aux_motor_snapshot_keeps_startup_config_until_first_publication() {
         })
         .unwrap();
 }
+
+#[test]
+fn execute_pending_persistence_falls_through_to_save_after_failed_restore() {
+    use crate::config::{FloatOutBoyConfig, FloatOutBoyConfigImage, FloatOutBoyStartupConfig};
+
+    let firmware = FirmwareTest::new();
+    firmware.fail_eeprom_read(vescpkg_rs::EepromWordOffset::from_index(2));
+    let writes_before = firmware.eeprom_write_count();
+    let started = SystemInstant::from_ticks(0);
+    let parked = SystemInstant::from_ticks(SYSTEM_TICK_RATE_HZ * 2);
+    let mut state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
+    state.make_parked_for_test(started);
+    state.set_disengage_and_brake_ticks_for_test(started, started);
+    let mut pending = FloatOutBoyConfigImage::defaults();
+    assert!(pending.editor().set(
+        FloatOutBoyStartupConfig::PITCH_TOLERANCE_FIELD,
+        Angle::from_degrees(8.5)
+    ));
+    state.commit_custom_config(&FloatOutBoyConfig::from_image(&pending), started);
+    state.queue_config_restore(crate::package::state::RestoreKind::Settings);
+
+    let wrote = firmware
+        .with_effects(|effects| execute_pending_persistence(&mut state, effects, parked, false));
+    assert!(wrote);
+    assert_eq!(state.pending_restores(), (None, None));
+    assert!(firmware.eeprom_write_count() > writes_before);
+}

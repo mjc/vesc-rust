@@ -47,9 +47,8 @@ pub(super) fn execute_pending_persistence(
     now: SystemInstant,
     should_terminate: bool,
 ) -> bool {
-    if let Some(kind) = state.take_queued_config_restore()
-        && state.execute_queued_config_restore(io, kind, now, should_terminate)
-            == ConfigPersistenceOutcome::Attempted
+    if state.execute_pending_config_restore(io, now, should_terminate)
+        == ConfigPersistenceOutcome::Attempted
     {
         return true;
     }

@@ -109,7 +109,7 @@ fn drain_main_cmd_queue(
             }
             MainCommand::CfgRestore => state.queue_config_restore(RestoreKind::Settings),
             MainCommand::Lock { disabled } => {
-                state.queue_config_restore(RestoreKind::Lock(disabled));
+                state.queue_config_lock(disabled);
             }
             MainCommand::Handtest { enabled } => {
                 if let Some(kind) = state.prepare_handtest_command(enabled) {

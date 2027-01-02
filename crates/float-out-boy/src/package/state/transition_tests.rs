@@ -1209,3 +1209,186 @@ fn engage_restarts_angle_fault_timers_for_first_running_ticks() {
         FloatOutBoyRunState::Running
     );
 }
+
+fn seed_motion_rpm(state: &mut FloatOutBoyPackageState, rpm: f32, samples: usize) {
+    let dt = crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD;
+    let erpm = Rpm::from_revolutions_per_minute(rpm);
+    for _ in 0..samples {
+        state.motor_kinematics.motion.record(erpm, dt);
+    }
+}
+
+#[test]
+fn darkride_traction_detection_cuts_current_and_decays_before_slip_clears() {
+    let telemetry = FirmwareTest::new()
+        .with_motor_erpm_duty(-3_000.0, 0.50)
+        .with_input_voltage(InputVoltage::new(Voltage::from_volts(72.0)));
+    telemetry.set_imu_ready(true);
+    let payloads = darkride_no_footpads_payloads(FloatOutBoyMode::Normal)
+        .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.50)));
+    let mut state = FloatOutBoyPackageState::new(payloads);
+    state.motor_kinematics.motion.reset_acceleration();
+    seed_motion_rpm(&mut state, 0.0, 40);
+
+    tick(&mut state, &telemetry, 10_000);
+    assert_eq!(
+        state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::Detected
+    );
+    assert_eq!(
+        state.all_data_payloads().ride_state().setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::None
+    );
+    assert_eq!(state.wheelslip_ticks, SystemInstant::from_ticks(10_000));
+    assert!(state.traction_control);
+
+    seed_motion_rpm(&mut state, -3_000.0, 255);
+    tick(&mut state, &telemetry, 12_000);
+    assert!(!state.traction_control);
+    assert_eq!(
+        state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::Detected
+    );
+
+    tick(&mut state, &telemetry, 12_001);
+    assert_eq!(
+        state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::None
+    );
+    assert!(!state.traction_control);
+}
+
+#[test]
+fn traction_clear_handles_wrapping_timestamps_and_skips_same_tick_protection() {
+    let telemetry = FirmwareTest::new()
+        .with_motor_erpm_duty(1_000.0, 0.84)
+        .with_input_voltage(InputVoltage::new(Voltage::from_volts(72.0)));
+    telemetry.set_imu_ready(true);
+    let payloads = running_payloads(FloatOutBoyMode::Normal)
+        .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.84)));
+    let ride_state = payloads
+        .ride_state()
+        .with_wheelslip(FloatOutBoyWheelSlipState::Detected)
+        .with_setpoint_adjustment(crate::protocol::FloatOutBoySetpointAdjustment::None);
+    let mut state = FloatOutBoyPackageState::new(payloads.with_ride_state(ride_state));
+    state.traction_control = true;
+    state.wheelslip_ticks = SystemInstant::from_ticks(u32::MAX - 500);
+    seed_motion_rpm(&mut state, 1_000.0, 255);
+
+    // Exact 200 ms elapsed across u32 wrap: traction cut decays while slip stays active.
+    tick(&mut state, &telemetry, 1_499);
+    assert!(!state.traction_control);
+    assert_eq!(
+        state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::Detected
+    );
+    assert_eq!(
+        state.all_data_payloads().ride_state().setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::None
+    );
+
+    // Clearing tick suppresses protective duty pushback until the next tick.
+    tick(&mut state, &telemetry, 1_500);
+    assert_eq!(
+        state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::None
+    );
+    assert_eq!(
+        state.all_data_payloads().ride_state().setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::None
+    );
+
+    tick(&mut state, &telemetry, 1_501);
+    assert_eq!(
+        state.all_data_payloads().ride_state().setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::PushbackDuty
+    );
+}
+
+#[test]
+fn traction_detection_is_skipped_in_flywheel_and_centering() {
+    let telemetry = FirmwareTest::new()
+        .with_motor_erpm_duty(3_000.0, 0.50)
+        .with_input_voltage(InputVoltage::new(Voltage::from_volts(72.0)));
+    telemetry.set_imu_ready(true);
+
+    let flywheel_payloads = running_payloads(FloatOutBoyMode::Flywheel)
+        .with_footpad(FloatOutBoyFootpadSample::new(
+            Voltage::ZERO,
+            Voltage::ZERO,
+            FloatOutBoyFootpadState::None,
+        ))
+        .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.50)));
+    let mut flywheel_state = FloatOutBoyPackageState::new(flywheel_payloads);
+    flywheel_state.motor_kinematics.motion.reset_acceleration();
+    seed_motion_rpm(&mut flywheel_state, 0.0, 40);
+    tick(&mut flywheel_state, &telemetry, 10);
+    assert_eq!(
+        flywheel_state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::None
+    );
+    assert!(!flywheel_state.traction_control);
+
+    let centering_payloads = running_payloads(FloatOutBoyMode::Normal)
+        .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.50)));
+    let centering_ride = centering_payloads
+        .ride_state()
+        .with_setpoint_adjustment(crate::protocol::FloatOutBoySetpointAdjustment::Centering);
+    let mut centering_state =
+        FloatOutBoyPackageState::new(centering_payloads.with_ride_state(centering_ride));
+    centering_state.runtime_board_setpoint = Angle::from_degrees(2.0);
+    centering_state.motor_kinematics.motion.reset_acceleration();
+    seed_motion_rpm(&mut centering_state, 0.0, 40);
+    tick(&mut centering_state, &telemetry, 10);
+    assert_eq!(
+        centering_state.all_data_payloads().ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::None
+    );
+    assert_eq!(
+        centering_state
+            .all_data_payloads()
+            .ride_state()
+            .setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::Centering
+    );
+}
+
+#[test]
+fn reverse_stop_skips_traction_update_and_zeros_target_above_duty_limit_with_wheelslip() {
+    let telemetry = FirmwareTest::new()
+        .with_motor_erpm_duty(-1_000.0, 0.91)
+        .with_signed_trip_distance(SignedTripDistance::new(Distance::from_meters(-0.03)))
+        .with_input_voltage(InputVoltage::new(Voltage::from_volts(72.0)));
+    telemetry.set_imu_ready(true);
+    let payloads = running_payloads(FloatOutBoyMode::Normal)
+        .with_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.91)));
+    let ride_state = payloads
+        .ride_state()
+        .with_setpoint_adjustment(crate::protocol::FloatOutBoySetpointAdjustment::ReverseStop)
+        .with_wheelslip(FloatOutBoyWheelSlipState::Detected);
+    let mut state = FloatOutBoyPackageState::new(payloads.with_ride_state(ride_state));
+    state.reverse_stop.update(
+        Distance::from_meters(-0.03),
+        Rpm::from_revolutions_per_minute(-500.0),
+        Angle::from_degrees(5.0),
+        SystemInstant::from_ticks(5_000),
+        true,
+        crate::config::FLOAT_OUT_BOY_MAIN_THREAD_PERIOD,
+    );
+    state.runtime_board_setpoint = Angle::from_degrees(5.0);
+    state.wheelslip_ticks = SystemInstant::from_ticks(1);
+    seed_motion_rpm(&mut state, -1_000.0, 255);
+
+    tick(&mut state, &telemetry, 5_000);
+    let updated = state.all_data_payloads();
+    assert_eq!(
+        updated.ride_state().setpoint_adjustment(),
+        crate::protocol::FloatOutBoySetpointAdjustment::ReverseStop
+    );
+    assert_eq!(
+        updated.ride_state().wheelslip(),
+        FloatOutBoyWheelSlipState::Detected
+    );
+    assert_eq!(state.wheelslip_ticks, SystemInstant::from_ticks(1));
+    assert!(updated.setpoints().board() < Angle::from_degrees(5.0));
+}

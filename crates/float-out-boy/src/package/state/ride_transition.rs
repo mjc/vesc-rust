@@ -557,13 +557,41 @@ fn exceeds_low_voltage_sag_ratio(voltage_delta: Voltage, motor_current: Current)
     voltage_delta.as_volts() * 20.0 / motor_current.as_amps() > 1.0
 }
 
-fn apply_temperature_protection(
+struct ProtectiveSetpoint {
+    adjustment: FloatOutBoySetpointAdjustment,
+    target: Angle,
+    reason: FloatOutBoyBeepReason,
+    alert: Option<FloatOutBoyBeeperAlert>,
+}
+
+impl ProtectiveSetpoint {
+    fn alert(
+        reason: FloatOutBoyBeepReason,
+        alert: FloatOutBoyBeeperAlert,
+        (adjustment, target): (FloatOutBoySetpointAdjustment, Angle),
+    ) -> Self {
+        Self {
+            adjustment,
+            target,
+            reason,
+            alert: Some(alert),
+        }
+    }
+
+    fn apply(self, phase: &mut ControlTick) -> Angle {
+        phase.set_adjustment(self.adjustment);
+        phase.beep_reason = self.reason;
+        phase.beeper_alert = self.alert;
+        self.target
+    }
+}
+
+fn temperature_protection(
     state: &FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
     bms_faults: BmsFaults,
-    phase: &mut ControlTick,
-    target: &mut Angle,
-) -> bool {
+) -> Option<(FloatOutBoyBeepReason, bool)> {
+    use FloatOutBoyBeepReason as Reason;
     let warning_margin = Temperature::from_degrees_celsius(3.0);
     let tiltback_margin = Temperature::from_degrees_celsius(1.0);
     let mosfet_warn = state
@@ -579,147 +607,163 @@ fn apply_temperature_protection(
     let mosfet_temp = telemetry.mosfet_temperature.temperature();
     let motor_temp = telemetry.motor_temperature.temperature();
 
-    let (tiltback, reason) = if mosfet_temp > mosfet_warn {
-        (
-            mosfet_temp > mosfet_warn + tiltback_margin,
-            FloatOutBoyBeepReason::TempFet,
-        )
+    if mosfet_temp > mosfet_warn {
+        Some((Reason::TempFet, mosfet_temp > mosfet_warn + tiltback_margin))
     } else if motor_temp > motor_warn {
-        (
-            motor_temp > motor_warn + tiltback_margin,
-            FloatOutBoyBeepReason::TempMotor,
-        )
+        Some((Reason::TempMotor, motor_temp > motor_warn + tiltback_margin))
     } else if bms_faults.contains(BmsFaults::CELL_OVER_TEMPERATURE) {
-        (true, FloatOutBoyBeepReason::TempCellOver)
+        Some((Reason::TempCellOver, true))
     } else if bms_faults.contains(BmsFaults::CELL_UNDER_TEMPERATURE) {
-        (true, FloatOutBoyBeepReason::TempCellUnder)
+        Some((Reason::TempCellUnder, true))
     } else if bms_faults.contains(BmsFaults::BMS_OVER_TEMPERATURE) {
-        (true, FloatOutBoyBeepReason::BmsTempOver)
+        Some((Reason::BmsTempOver, true))
     } else {
-        return false;
-    };
-
-    if tiltback {
-        phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackTemperature);
-        *target = directional_angle(
-            state.config.low_voltage_pushback_angle(),
-            phase.motor_erpm.is_positive(),
-        );
-    } else {
-        phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
+        None
     }
-    phase.beep_reason = reason;
-    phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Long(3));
-    true
 }
 
-fn apply_protective_setpoint(
+fn low_voltage_protection(
+    state: &FloatOutBoyPackageState,
+    voltage: VoltageStatus,
+    phase: &ControlTick,
+) -> Option<ProtectiveSetpoint> {
+    use FloatOutBoyBeepReason as Reason;
+    use FloatOutBoySetpointAdjustment as Adjustment;
+
+    let cell_low = voltage.bms_faults.contains(BmsFaults::CELL_UNDER_VOLTAGE);
+    let threshold = pack_voltage_threshold(
+        state.config.low_voltage_threshold(),
+        state.motor_config.battery_cell_count,
+    );
+    (cell_low || voltage.battery_voltage < threshold).then(|| {
+        let delta = threshold - voltage.battery_voltage;
+        let current = state
+            .all_data_payloads
+            .directional_motor_current()
+            .current()
+            .abs();
+        let tiltback = cell_low
+            || delta > Voltage::from_volts(2.0)
+            || current < Current::from_amps(5.0)
+            || exceeds_low_voltage_sag_ratio(delta, current);
+        let reason = if cell_low {
+            Reason::CellLowVoltage
+        } else {
+            Reason::LowVoltage
+        };
+        // Sag warnings unwind the board angle. Heat and high voltage hold it.
+        let response = if tiltback {
+            (
+                Adjustment::PushbackLowVoltage,
+                directional_angle(
+                    state.config.low_voltage_pushback_angle(),
+                    phase.motor_erpm.is_positive(),
+                ),
+            )
+        } else {
+            (Adjustment::None, Angle::ZERO)
+        };
+        ProtectiveSetpoint::alert(reason, FloatOutBoyBeeperAlert::Short(3), response)
+    })
+}
+
+fn protective_setpoint(
     state: &FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
-    phase: &mut ControlTick,
-    system_time_ticks: SystemInstant,
+    phase: &ControlTick,
+    now: SystemInstant,
     voltage: VoltageStatus,
-    target: &mut Angle,
-) {
+) -> ProtectiveSetpoint {
+    use FloatOutBoyBeepReason as Reason;
+    use FloatOutBoyBeeperAlert as Alert;
+    use FloatOutBoySetpointAdjustment as Adjustment;
     let duty = state.all_data_payloads.duty_cycle().ratio().as_ratio();
-    let bms_faults = voltage.bms_faults;
-    let battery_voltage = voltage.battery_voltage;
-    let erpm_positive = phase.motor_erpm.is_positive();
-
+    let VoltageStatus {
+        bms_faults,
+        battery_voltage,
+        high_voltage_threshold,
+    } = voltage;
+    let directed = |angle| directional_angle(angle, phase.motor_erpm.is_positive());
+    let previous = phase.ride_state.setpoint_adjustment();
+    let clear = ProtectiveSetpoint {
+        adjustment: if crate::protocol::is_pushback(previous) {
+            Adjustment::None
+        } else {
+            previous
+        },
+        target: Angle::ZERO,
+        reason: phase.beep_reason,
+        alert: phase.beeper_alert,
+    };
     if duty > state.runtime_duty_pushback_threshold().as_ratio() {
-        *target = directional_angle(state.runtime_duty_pushback_angle(), erpm_positive);
-        match phase.ride_state.mode() {
-            FloatOutBoyMode::Flywheel => {}
-            FloatOutBoyMode::Normal | FloatOutBoyMode::Handtest => {
-                phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackDuty);
-            }
-        }
-        return;
+        return ProtectiveSetpoint {
+            adjustment: if phase.ride_state.mode() == FloatOutBoyMode::Flywheel {
+                previous
+            } else {
+                Adjustment::PushbackDuty
+            },
+            target: directed(state.runtime_duty_pushback_angle()),
+            ..clear
+        };
     }
 
     let above_min_duty = duty > 0.05;
-    if above_min_duty {
-        let cell_high = bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE);
-        if cell_high || battery_voltage > voltage.high_voltage_threshold {
-            let tiltback = cell_high
-                || system_time_ticks.wrapping_duration_since(state.high_voltage_ticks)
-                    > TickDuration::saturating_from_millis(500)
-                || battery_voltage > voltage.high_voltage_threshold + Voltage::from_volts(1.0);
-            phase.beep_reason = if cell_high {
-                FloatOutBoyBeepReason::CellHighVoltage
-            } else {
-                FloatOutBoyBeepReason::HighVoltage
-            };
-            phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Short(3));
-            if tiltback {
-                phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackHighVoltage);
-                *target =
-                    directional_angle(state.config.high_voltage_pushback_angle(), erpm_positive);
-            } else {
-                phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
-            }
-            return;
-        }
+    let cell_high = bms_faults.contains(BmsFaults::CELL_OVER_VOLTAGE);
+    if above_min_duty && (cell_high || battery_voltage > high_voltage_threshold) {
+        let tiltback = cell_high
+            || now.wrapping_duration_since(state.high_voltage_ticks)
+                > TickDuration::saturating_from_millis(500)
+            || battery_voltage > high_voltage_threshold + Voltage::from_volts(1.0);
+        let reason = if cell_high {
+            Reason::CellHighVoltage
+        } else {
+            Reason::HighVoltage
+        };
+        let response = if tiltback {
+            (
+                Adjustment::PushbackHighVoltage,
+                directed(state.config.high_voltage_pushback_angle()),
+            )
+        } else {
+            (Adjustment::None, state.runtime_board_setpoint)
+        };
+        return ProtectiveSetpoint::alert(reason, Alert::Short(3), response);
     }
-
     if bms_faults.contains(BmsFaults::CONNECTION) {
-        phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackError);
-        *target = directional_angle(state.config.high_voltage_pushback_angle(), erpm_positive);
-        phase.beep_reason = FloatOutBoyBeepReason::BmsConnection;
-        phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Long(3));
-        return;
-    }
-
-    if apply_temperature_protection(state, telemetry, bms_faults, phase, target) {
-        return;
-    }
-
-    if above_min_duty {
-        let cell_low = bms_faults.contains(BmsFaults::CELL_UNDER_VOLTAGE);
-        let low_voltage_threshold = pack_voltage_threshold(
-            state.config.low_voltage_threshold(),
-            state.motor_config.battery_cell_count,
+        return ProtectiveSetpoint::alert(
+            Reason::BmsConnection,
+            Alert::Long(3),
+            (
+                Adjustment::PushbackError,
+                directed(state.config.high_voltage_pushback_angle()),
+            ),
         );
-        if cell_low || battery_voltage < low_voltage_threshold {
-            let voltage_delta = low_voltage_threshold - battery_voltage;
-            let motor_current = state
-                .all_data_payloads
-                .directional_motor_current()
-                .current()
-                .abs();
-            let tiltback = voltage_delta > Voltage::from_volts(2.0)
-                || motor_current < Current::from_amps(5.0)
-                || exceeds_low_voltage_sag_ratio(voltage_delta, motor_current)
-                || cell_low;
-            if tiltback {
-                phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackLowVoltage);
-                *target =
-                    directional_angle(state.config.low_voltage_pushback_angle(), erpm_positive);
-            } else {
-                phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
-                *target = Angle::ZERO;
-            }
-            phase.beep_reason = if cell_low {
-                FloatOutBoyBeepReason::CellLowVoltage
-            } else {
-                FloatOutBoyBeepReason::LowVoltage
-            };
-            phase.beeper_alert = Some(FloatOutBoyBeeperAlert::Short(3));
-            return;
-        }
     }
-
+    if let Some((reason, tiltback)) = temperature_protection(state, telemetry, bms_faults) {
+        let response = if tiltback {
+            (
+                Adjustment::PushbackTemperature,
+                directed(state.config.low_voltage_pushback_angle()),
+            )
+        } else {
+            (Adjustment::None, state.runtime_board_setpoint)
+        };
+        return ProtectiveSetpoint::alert(reason, Alert::Long(3), response);
+    }
+    if above_min_duty && let Some(low) = low_voltage_protection(state, voltage, phase) {
+        return low;
+    }
     let speed = state.all_data_payloads.vehicle_speed().speed();
     let speed_threshold = state.config.speed_pushback_threshold();
     if speed_threshold.is_positive() && speed.abs() > speed_threshold {
-        phase.set_adjustment(FloatOutBoySetpointAdjustment::PushbackSpeed);
-        *target = directional_angle(state.runtime_duty_pushback_angle(), speed.is_positive());
-        phase.beep_reason = FloatOutBoyBeepReason::Speed;
-    } else {
-        if crate::protocol::is_pushback(phase.ride_state.setpoint_adjustment()) {
-            phase.set_adjustment(FloatOutBoySetpointAdjustment::None);
+        ProtectiveSetpoint {
+            adjustment: Adjustment::PushbackSpeed,
+            target: directional_angle(state.runtime_duty_pushback_angle(), speed.is_positive()),
+            reason: Reason::Speed,
+            ..clear
         }
-        *target = Angle::ZERO;
+    } else {
+        clear
     }
 }
 
@@ -744,6 +788,59 @@ fn adjustment_step(
     vesc_units::numeric::angle_step(speed, elapsed)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TractionStep {
+    /// Traction loss was detected or active slip was updated (including on the clearing tick).
+    Handled,
+    /// Slip was neither detected nor active; caller may evaluate protective setpoints.
+    Inactive,
+}
+
+fn step_traction_control(
+    state: &mut FloatOutBoyPackageState,
+    phase: &mut ControlTick,
+    acceleration: RpmPerSecond,
+    above_duty_limit: bool,
+    now: SystemInstant,
+) -> TractionStep {
+    let accel_abs = acceleration.abs();
+    let detected = phase.ride_state.mode() != FloatOutBoyMode::Flywheel
+        && accel_abs > TRACTION_ACCEL_DETECT
+        && acceleration.is_negative() == phase.motor_erpm.is_negative()
+        && state.all_data_payloads.duty_cycle().ratio() > TRACTION_DUTY
+        && phase.motor_erpm.abs() > TRACTION_ERPM;
+    if detected {
+        phase.ride_state = phase
+            .ride_state
+            .with_wheelslip(FloatOutBoyWheelSlipState::Detected)
+            .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::None);
+        state.wheelslip_ticks = now;
+        if phase.ride_state.darkride().is_active() {
+            state.traction_control = true;
+        }
+        return TractionStep::Handled;
+    }
+    match phase.ride_state.wheelslip() {
+        FloatOutBoyWheelSlipState::Detected => {
+            if accel_abs < TRACTION_ACCEL_CLEAR {
+                state.traction_control = false;
+            }
+            if above_duty_limit {
+                state.wheelslip_ticks = now;
+            } else if now.wrapping_duration_since(state.wheelslip_ticks) > TRACTION_CLEAR_DELAY
+                && state.motor_duty_raw < TRACTION_RAW_DUTY_CLEAR
+            {
+                state.traction_control = false;
+                phase.ride_state = phase
+                    .ride_state
+                    .with_wheelslip(FloatOutBoyWheelSlipState::None);
+            }
+            TractionStep::Handled
+        }
+        FloatOutBoyWheelSlipState::None => TractionStep::Inactive,
+    }
+}
+
 fn select_running_board_target(
     state: &mut FloatOutBoyPackageState,
     telemetry: &MotorRuntimeSnapshot,
@@ -754,7 +851,6 @@ fn select_running_board_target(
     voltage: VoltageStatus,
 ) -> Angle {
     let darkride = phase.ride_state.darkride();
-    let mut wheelslip_active = phase.ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected;
     // Warning-only and slip paths hold the current angle. Continuing toward a
     // previous fault's target could add tilt after its trigger has cleared.
     let mut target = state.runtime_board_setpoint;
@@ -779,7 +875,6 @@ fn select_running_board_target(
         | FloatOutBoySetpointAdjustment::PushbackHighVoltage
         | FloatOutBoySetpointAdjustment::PushbackLowVoltage
         | FloatOutBoySetpointAdjustment::PushbackTemperature => {
-            let accel_abs = acceleration.abs();
             if !darkride.is_active()
                 && state
                     .reverse_stop
@@ -787,50 +882,20 @@ fn select_running_board_target(
             {
                 target = state.reverse_stop.setpoint();
                 phase.set_adjustment(FloatOutBoySetpointAdjustment::ReverseStop);
-            } else if phase.ride_state.mode() != FloatOutBoyMode::Flywheel
-                && accel_abs > TRACTION_ACCEL_DETECT
-                && acceleration.is_negative() == phase.motor_erpm.is_negative()
-                && state.all_data_payloads.duty_cycle().ratio() > TRACTION_DUTY
-                && phase.motor_erpm.abs() > TRACTION_ERPM
+            } else if step_traction_control(
+                state,
+                phase,
+                acceleration,
+                above_duty_limit,
+                system_time_ticks,
+            ) == TractionStep::Inactive
             {
-                wheelslip_active = true;
-                phase.ride_state = phase
-                    .ride_state
-                    .with_wheelslip(FloatOutBoyWheelSlipState::Detected)
-                    .with_setpoint_adjustment(FloatOutBoySetpointAdjustment::None);
-                state.wheelslip_ticks = system_time_ticks;
-                if darkride.is_active() {
-                    state.traction_control = true;
-                }
-            } else if wheelslip_active {
-                if accel_abs < TRACTION_ACCEL_CLEAR {
-                    state.traction_control = false;
-                }
-                if above_duty_limit {
-                    state.wheelslip_ticks = system_time_ticks;
-                } else if system_time_ticks.wrapping_duration_since(state.wheelslip_ticks)
-                    > TRACTION_CLEAR_DELAY
-                    && state.motor_duty_raw < TRACTION_RAW_DUTY_CLEAR
-                {
-                    wheelslip_active = false;
-                    state.traction_control = false;
-                    phase.ride_state = phase
-                        .ride_state
-                        .with_wheelslip(FloatOutBoyWheelSlipState::None);
-                }
-            } else {
-                apply_protective_setpoint(
-                    state,
-                    telemetry,
-                    phase,
-                    system_time_ticks,
-                    voltage,
-                    &mut target,
-                );
+                target = protective_setpoint(state, telemetry, phase, system_time_ticks, voltage)
+                    .apply(phase);
             }
         }
     }
-    if wheelslip_active && above_duty_limit {
+    if phase.ride_state.wheelslip() == FloatOutBoyWheelSlipState::Detected && above_duty_limit {
         Angle::ZERO
     } else {
         target

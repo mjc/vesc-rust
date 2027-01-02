@@ -215,9 +215,7 @@ impl FloatOutBoyPackageState {
             self.finalize_startup_config();
         } else {
             self.startup = StartupConfig::Unloaded;
-            self.config.reset_to_defaults_in_place();
-            self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-            self.active_config_dirty = true;
+            self.control_config_mut().reset_to_defaults_in_place();
         }
     }
 

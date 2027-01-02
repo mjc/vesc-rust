@@ -788,8 +788,7 @@ impl FloatOutBoyPackageState {
             self.startup = StartupConfig::Unloaded;
             self.config.reset_to_defaults_in_place();
         }
-        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
-        self.active_config_dirty = true;
+        self.invalidate_config_and_imu();
     }
 
     pub(crate) fn init_in_place(
@@ -964,7 +963,7 @@ impl FloatOutBoyPackageState {
         let limits_changed = self.motor_config.motor_current_limits != config.motor_current_limits;
         if limits_changed || self.motor_config.motor_torque_constant != config.motor_torque_constant
         {
-            self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+            self.invalidate_imu_config();
         }
         if self.config.hardware_led_mode().uses_internal_leds()
             && (limits_changed
@@ -1157,6 +1156,27 @@ impl FloatOutBoyPackageState {
     ) {
         update(&mut self.imu_events);
         self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+    }
+
+    fn invalidate_imu_config(&mut self) {
+        self.imu_cfg_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+    }
+
+    fn invalidate_config_and_imu(&mut self) {
+        self.invalidate_imu_config();
+        self.active_config_dirty = true;
+    }
+
+    /// Edits visible to app clients but not used by the IMU callback.
+    fn active_config_mut(&mut self) -> &mut FloatOutBoyConfig {
+        self.active_config_dirty = true;
+        &mut self.config
+    }
+
+    /// Edits that also change the next IMU snapshot.
+    fn control_config_mut(&mut self) -> &mut FloatOutBoyConfig {
+        self.invalidate_config_and_imu();
+        &mut self.config
     }
 
     pub(super) fn reconfigure_main_loop_filters(&mut self, frequency: vescpkg_rs::SampleRate) {
