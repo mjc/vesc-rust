@@ -1038,9 +1038,11 @@ impl FloatOutBoyPackageState {
     }
 
     fn enqueue_tone_command(&mut self, cmd: super::imu_callback::ImuToneCommand) {
-        self.update_imu_events(|events| events.request_tone(cmd));
-        #[cfg(test)]
-        cmd.apply(&mut self.test_imu.motor_control, self.imu_filter_frequency);
+        if self.imu_events.request_tone(cmd) {
+            self.imu_events_ver = vescpkg_rs::SeqlockVersion::UNINITIALIZED;
+            #[cfg(test)]
+            cmd.apply(&mut self.test_imu.motor_control, self.imu_filter_frequency);
+        }
     }
 
     fn motor_torque_constant(&self) -> MotorTorqueConstant {
@@ -1112,7 +1114,7 @@ impl FloatOutBoyPackageState {
     #[inline(never)]
     fn play_motor_click(&mut self) {
         let startup = self.config.startup();
-        self.enqueue_tone_command(super::imu_callback::ImuToneCommand::play_click(
+        self.enqueue_tone_command(super::imu_callback::ImuToneCommand::Click(
             startup.click_current(),
         ));
     }

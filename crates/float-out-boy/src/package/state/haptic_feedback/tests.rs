@@ -193,3 +193,72 @@ fn negative_regen_limit_produces_refloat_battery_saturation() {
 
     assert_eq!(saturation, Ratio::from_ratio_const(0.5));
 }
+
+#[test]
+fn steady_vibration_skips_redundant_event_publication_until_change_stop_or_click() {
+    let mut state = duty_state();
+    state
+        .all_data_payloads
+        .set_duty_cycle(DutyCycle::new(SignedRatio::from_ratio_const(0.90)));
+    assert_eq!(
+        state.feedback_type(),
+        Some(HapticFeedbackType::DutyContinuous)
+    );
+    assert!(state.config.edit_via_wire(|editor| editor.set(
+        crate::config::FloatOutBoyHapticConfig::VIBRATE_STRENGTH_FIELD,
+        vescpkg_rs::MotorCurrent::new(Current::from_amps(2.0)),
+    )));
+    let (events_lock, _events_tx) = vescpkg_rs::Seqlock::<
+        _,
+        crate::package::imu_callback::ImuEventsTag,
+    >::new_pair(state.imu_events);
+    let commit = |state: &mut FloatOutBoyPackageState| {
+        state.imu_events_ver = events_lock.version();
+        assert!(state.imu_events_ver.is_committed());
+    };
+    commit(&mut state);
+
+    let _ = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(0));
+    assert!(!state.imu_events_ver.is_committed());
+    commit(&mut state);
+
+    // Same steady vibration parameters must not invalidate imu_events_ver.
+    let _ = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(1));
+    assert!(state.imu_events_ver.is_committed());
+
+    // Speed change alters scaled vibration intensity and republishes.
+    state.all_data_payloads = state
+        .all_data_payloads
+        .with_vehicle_speed(vescpkg_rs::VehicleSpeed::from_meters_per_second(5.0));
+    let _ = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(2));
+    assert!(!state.imu_events_ver.is_committed());
+    commit(&mut state);
+
+    // Stop publishes, and restarting at the same speed republishes.
+    state.all_data_payloads.set_ride_state(
+        state
+            .all_data_payloads
+            .ride_state()
+            .with_run_state(FloatOutBoyRunState::Ready),
+    );
+    let _ = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(3));
+    assert!(!state.imu_events_ver.is_committed());
+    commit(&mut state);
+
+    state.all_data_payloads.set_ride_state(
+        state
+            .all_data_payloads
+            .ride_state()
+            .with_run_state(FloatOutBoyRunState::Running),
+    );
+    let _ = state.refresh_haptic_runtime_state(SystemInstant::from_ticks(4));
+    assert!(!state.imu_events_ver.is_committed());
+    commit(&mut state);
+
+    // Repeated clicks always invalidate imu_events_ver.
+    state.play_motor_click();
+    assert!(!state.imu_events_ver.is_committed());
+    commit(&mut state);
+    state.play_motor_click();
+    assert!(!state.imu_events_ver.is_committed());
+}

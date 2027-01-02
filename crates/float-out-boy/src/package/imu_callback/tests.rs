@@ -1,6 +1,7 @@
 use super::{
-    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuToneCommand,
-    MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
+    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuRateUpdate, ImuToMainTelemetry,
+    ImuToneCommand, MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload,
+    MainToImuFast, ToneParams,
 };
 use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
@@ -77,13 +78,16 @@ fn tone_events_apply_once_across_the_main_to_imu_channel() {
     let intensity = MotorCurrent::new(Current::from_amps(2.0));
     let current = WireByte::new(37);
 
-    events.request_tone(ImuToneCommand::play_tone(frequency, intensity));
+    assert!(events.request_tone(ImuToneCommand::Play(ToneParams {
+        frequency,
+        intensity,
+    })));
     channel.write_ref(&mut tx, &events);
     core.apply_events(&channel.try_read().unwrap());
     expected.play_tone(frequency, intensity, rate);
     assert_eq!(core.motor_control, expected);
 
-    events.request_tone(ImuToneCommand::play_click(current));
+    assert!(events.request_tone(ImuToneCommand::Click(current)));
     channel.write_ref(&mut tx, &events);
     core.apply_events(&channel.try_read().unwrap());
     expected.play_click(current, rate);
@@ -94,9 +98,38 @@ fn tone_events_apply_once_across_the_main_to_imu_channel() {
     assert_eq!(core.motor_control, super::MotorControl::default());
 
     core.motor_control = expected;
-    events.request_tone(ImuToneCommand::stop());
+    assert!(events.request_tone(ImuToneCommand::Stop));
     channel.write_ref(&mut tx, &events);
     core.apply_events(&channel.try_read().unwrap());
+    assert_eq!(core.motor_control, super::MotorControl::default());
+}
+
+#[test]
+fn rate_changes_retune_sustained_output_without_replaying_clicks() {
+    let mut core = ImuCore::new();
+    let mut events = MainToImuEventsPayload::default();
+    let tone = ToneParams {
+        frequency: Frequency::from_hertz(70.0),
+        intensity: MotorCurrent::new(Current::from_amps(2.0)),
+    };
+    assert!(events.request_tone(ImuToneCommand::Play(tone)));
+    core.apply_events(&events);
+    let mut expected = core.motor_control;
+    assert!(!events.request_tone(ImuToneCommand::Play(tone)));
+    events.imu_rate_epoch = 1;
+    events.imu_rate_update = ImuRateUpdate::Initialize;
+    events.configured_imu_rate = SampleRate::from_hertz(1_400.0);
+    core.apply_events(&events);
+    expected.play_tone(tone.frequency, tone.intensity, events.configured_imu_rate);
+    assert_eq!(core.motor_control, expected);
+    assert_eq!(core.last_tone_seq, 1);
+
+    assert!(events.request_tone(ImuToneCommand::Click(WireByte::new(12))));
+    core.apply_events(&events);
+    core.motor_control.stop_tone();
+    events.imu_rate_epoch = 2;
+    events.configured_imu_rate = SampleRate::from_hertz(700.0);
+    core.apply_events(&events);
     assert_eq!(core.motor_control, super::MotorControl::default());
 }
 

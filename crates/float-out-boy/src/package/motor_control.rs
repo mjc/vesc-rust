@@ -206,6 +206,49 @@ struct ToneWave {
 }
 
 impl ToneWave {
+    fn new(
+        current: Option<&Self>,
+        frequency: Frequency,
+        intensity: MotorCurrent,
+        sample_rate: SampleRate,
+    ) -> Option<Self> {
+        let hz = frequency.as_hertz();
+        let rate = sample_rate.as_hertz();
+        let half_period = rate / (hz * 2.0);
+        if !hz.is_finite()
+            || hz <= 0.0
+            || !rate.is_finite()
+            || rate <= 0.0
+            || !intensity.is_finite()
+            || !half_period.is_finite()
+        {
+            return None;
+        }
+        // Refloat's integer divider clamps a sub-tick half-period to one tick.
+        let ticks = u16::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(
+            half_period,
+        ))
+        .unwrap_or(u16::MAX);
+        let half_period = NonZeroU16::new(ticks).unwrap_or(NonZeroU16::MIN);
+        let (remaining, high) = match current {
+            None => (half_period, false),
+            Some(wave) => (
+                if wave.half_period == half_period {
+                    wave.remaining
+                } else {
+                    half_period
+                },
+                wave.high,
+            ),
+        };
+        Some(Self {
+            half_period,
+            remaining,
+            high,
+            intensity,
+        })
+    }
+
     fn advance(&mut self) -> bool {
         if let Some(remaining) = NonZeroU16::new(self.remaining.get().saturating_sub(1)) {
             self.remaining = remaining;
@@ -218,6 +261,30 @@ impl ToneWave {
 }
 
 impl ToneState {
+    const fn wave(&self) -> Option<&ToneWave> {
+        match self {
+            Self::Silent => None,
+            Self::Continuous { wave } | Self::Click { wave, .. } => Some(wave),
+        }
+    }
+
+    fn play(
+        &mut self,
+        frequency: Frequency,
+        intensity: MotorCurrent,
+        rate: SampleRate,
+        transitions: Option<NonZeroU8>,
+    ) {
+        *self = match (
+            ToneWave::new(self.wave(), frequency, intensity, rate),
+            transitions,
+        ) {
+            (None, _) => Self::Silent,
+            (Some(wave), None) => Self::Continuous { wave },
+            (Some(wave), Some(transitions)) => Self::Click { wave, transitions },
+        };
+    }
+
     fn next_current(&mut self, base: MotorCurrent) -> Option<MotorCurrent> {
         let wave = match self {
             Self::Silent => return None,
@@ -252,44 +319,7 @@ impl MotorControl {
         intensity: MotorCurrent,
         sample_rate: SampleRate,
     ) {
-        let hz = frequency.as_hertz();
-        let rate = sample_rate.as_hertz();
-        let half_period = rate / (hz * 2.0);
-        if !hz.is_finite()
-            || hz <= 0.0
-            || !rate.is_finite()
-            || rate <= 0.0
-            || !intensity.is_finite()
-            || !half_period.is_finite()
-        {
-            self.stop_tone();
-            return;
-        }
-        // Refloat's integer divider clamps a sub-tick half-period to one tick.
-        let ticks = u16::try_from(vesc_protocol::buffer::saturating_trunc_f32_to_u32(
-            half_period,
-        ))
-        .unwrap_or(u16::MAX);
-        let half_period = NonZeroU16::new(ticks).unwrap_or(NonZeroU16::MIN);
-        let (remaining, high) = match self.tone {
-            ToneState::Silent => (half_period, false),
-            ToneState::Continuous { wave } | ToneState::Click { wave, .. } => (
-                if wave.half_period == half_period {
-                    wave.remaining
-                } else {
-                    half_period
-                },
-                wave.high,
-            ),
-        };
-        self.tone = ToneState::Continuous {
-            wave: ToneWave {
-                half_period,
-                remaining,
-                high,
-                intensity,
-            },
-        };
+        self.tone.play(frequency, intensity, sample_rate, None);
     }
 
     /// Stop current-modulated motor tone output.
@@ -298,24 +328,14 @@ impl MotorControl {
     }
 
     /// Start the standard three-transition 350 Hz package click.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps linked ARM package images compact"
-    )]
-    #[inline(always)]
     pub fn play_click(&mut self, current: WireByte, sample_rate: SampleRate) {
         if current.as_u8() != 0 {
-            self.play_tone(
+            self.tone.play(
                 Frequency::from_hertz(350.0),
                 MotorCurrent::new(Current::from_amps(f32::from(current.as_u8()))),
                 sample_rate,
+                NonZeroU8::new(3),
             );
-            if let ToneState::Continuous { wave } = self.tone {
-                self.tone = ToneState::Click {
-                    wave,
-                    transitions: NonZeroU8::MIN.saturating_add(2),
-                };
-            }
         }
     }
 

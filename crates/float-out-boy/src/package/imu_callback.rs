@@ -39,66 +39,30 @@ pub(in crate::package) struct ImuChannelPerms {
     pub(in crate::package) recorder_tx: ProducerPerm<RecorderProdTag>,
 }
 
-/// Discriminant for [`ImuToneCommand`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) enum ImuToneKind {
-    #[default]
-    None,
-    Stop,
-    PlayTone,
-    PlayClick,
+/// Continuous motor-current tone parameters published from Main to IMU.
+#[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+#[seqlock(inline)]
+pub(in crate::package) struct ToneParams {
+    pub(in crate::package) frequency: Frequency,
+    pub(in crate::package) intensity: MotorCurrent,
 }
 
 /// Motor-current tone command published from Main to IMU.
-#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
-pub(in crate::package) struct ImuToneCommand {
-    kind: ImuToneKind,
-    frequency: Frequency,
-    intensity: MotorCurrent,
-    click_current: WireByte,
+#[derive(Debug, Default, Clone, Copy, PartialEq, SeqlockField)]
+#[repr(u8)]
+pub(in crate::package) enum ImuToneCommand {
+    #[default]
+    Stop,
+    Play(ToneParams),
+    Click(WireByte),
 }
 
 impl ImuToneCommand {
-    const ZERO: Self = Self {
-        kind: ImuToneKind::None,
-        frequency: Frequency::from_hertz(0.0),
-        intensity: MotorCurrent::ZERO,
-        click_current: WireByte::new(0),
-    };
-
-    pub(in crate::package) const fn stop() -> Self {
-        Self {
-            kind: ImuToneKind::Stop,
-            ..Self::ZERO
-        }
-    }
-
-    pub(in crate::package) const fn play_tone(
-        frequency: Frequency,
-        intensity: MotorCurrent,
-    ) -> Self {
-        Self {
-            kind: ImuToneKind::PlayTone,
-            frequency,
-            intensity,
-            ..Self::ZERO
-        }
-    }
-
-    pub(in crate::package) const fn play_click(current: WireByte) -> Self {
-        Self {
-            kind: ImuToneKind::PlayClick,
-            click_current: current,
-            ..Self::ZERO
-        }
-    }
-
     pub(in crate::package) fn apply(self, motor: &mut MotorControl, rate: SampleRate) {
-        match self.kind {
-            ImuToneKind::None => {}
-            ImuToneKind::Stop => motor.stop_tone(),
-            ImuToneKind::PlayTone => motor.play_tone(self.frequency, self.intensity, rate),
-            ImuToneKind::PlayClick => motor.play_click(self.click_current, rate),
+        match self {
+            Self::Stop => motor.stop_tone(),
+            Self::Play(params) => motor.play_tone(params.frequency, params.intensity, rate),
+            Self::Click(current) => motor.play_click(current, rate),
         }
     }
 }
@@ -204,9 +168,16 @@ pub(in crate::package) struct MainToImuEventsPayload {
 }
 
 impl MainToImuEventsPayload {
-    pub(in crate::package) fn request_tone(&mut self, cmd: ImuToneCommand) {
-        self.tone_seq = self.tone_seq.wrapping_add(1);
-        self.tone_cmd = cmd;
+    #[must_use]
+    pub(in crate::package) fn request_tone(&mut self, cmd: ImuToneCommand) -> bool {
+        match cmd {
+            ImuToneCommand::Play(_) if self.tone_cmd == cmd => false,
+            _ => {
+                self.tone_seq = self.tone_seq.wrapping_add(1);
+                self.tone_cmd = cmd;
+                true
+            }
+        }
     }
 
     pub(in crate::package) fn default_in_place()
@@ -218,7 +189,7 @@ impl MainToImuEventsPayload {
                 imu_rate_epoch: vescpkg_rs::pin_init::zeroed(),
                 imu_check_epoch: vescpkg_rs::pin_init::zeroed(),
             },
-            tone_cmd: ImuToneCommand::ZERO,
+            tone_cmd: ImuToneCommand::Stop,
             imu_rate_update: ImuRateUpdate::Recalibrate,
             configured_imu_rate: SampleRate::from_hertz(0.0),
             imu_rate_now: SystemInstant::from_ticks(0),
@@ -341,6 +312,7 @@ impl ImuCore {
 
     #[cfg_attr(target_arch = "arm", inline(never))]
     fn apply_events(&mut self, events: &MainToImuEventsPayload) {
+        let previous_rate = self.imu_frequency.filter_frequency();
         if events.imu_rate_epoch != self.last_imu_rate_epoch {
             self.last_imu_rate_epoch = events.imu_rate_epoch;
             self.apply_rate(events);
@@ -363,12 +335,15 @@ impl ImuCore {
             self.move_integral = MotorTorque::ZERO;
         }
 
-        if events.tone_seq != self.last_tone_seq {
+        let rate = self.imu_frequency.filter_frequency();
+        // Only a sustained tone follows rate changes. A click is a one-shot event.
+        let retune = match events.tone_cmd {
+            ImuToneCommand::Play(_) => rate != previous_rate,
+            ImuToneCommand::Stop | ImuToneCommand::Click(_) => false,
+        };
+        if events.tone_seq != self.last_tone_seq || retune {
             self.last_tone_seq = events.tone_seq;
-            events.tone_cmd.apply(
-                &mut self.motor_control,
-                self.imu_frequency.filter_frequency(),
-            );
+            events.tone_cmd.apply(&mut self.motor_control, rate);
         }
     }
 

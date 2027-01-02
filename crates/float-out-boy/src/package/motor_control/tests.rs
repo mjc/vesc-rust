@@ -281,6 +281,46 @@ fn shared_motor_control_preserves_long_tone_half_periods_above_255_ticks() {
 }
 
 #[test]
+fn play_click_handles_zero_current_and_invalid_sample_rate() {
+    let firmware = FirmwareTest::new();
+    let mut control = MotorControl::default();
+    let rate = SampleRate::from_hertz(1_400.0);
+
+    control.play_tone(
+        Frequency::from_hertz(70.0),
+        MotorCurrent::new(Current::from_amps(2.0)),
+        rate,
+    );
+    let active_tone = control;
+    control.play_click(WireByte::new(0), rate);
+    assert_eq!(control, active_tone);
+
+    control.play_click(WireByte::new(6), SampleRate::from_hertz(0.0));
+    assert!(control.apply(
+        firmware.motor(),
+        FloatOutBoyRunState::Running,
+        Rpm::ZERO,
+        SystemInstant::from_ticks(0),
+        (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+        Some(MotorCurrent::new(Current::from_amps(5.0))),
+    ));
+    assert_f32_eq!(firmware.commanded_current().current().as_amps(), 5.0);
+
+    control.play_click(WireByte::new(6), rate);
+    for expected in [-6.0, 6.0, 6.0, -6.0, -6.0, -6.0, 0.0] {
+        assert!(control.apply(
+            firmware.motor(),
+            FloatOutBoyRunState::Running,
+            Rpm::ZERO,
+            SystemInstant::from_ticks(0),
+            (ParkingBrakeMode::NEVER, MotorCurrent::ZERO),
+            Some(MotorCurrent::new(Current::ZERO)),
+        ));
+        assert_f32_eq!(firmware.commanded_current().current().as_amps(), expected);
+    }
+}
+
+#[test]
 fn shared_motor_control_stops_tone_on_invalid_frequency_rate_or_intensity() {
     let firmware = FirmwareTest::new();
     let mut control = MotorControl::default();
