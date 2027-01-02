@@ -152,6 +152,18 @@ pub(in crate::package) struct RecorderSampler {
 
 struct ActiveCapture<'a>(&'a AtomicBool);
 
+impl<'a> ActiveCapture<'a> {
+    fn try_begin(shared: &'a FloatOutBoyShared) -> Option<(Self, NonZeroU8)> {
+        // An idle callback need not announce a capture. A restart can still race this read.
+        shared.recorder_status.load().schedule()?;
+        shared.recorder_capture_active.store(true, Ordering::SeqCst);
+        let active = Self(&shared.recorder_capture_active);
+        // Paired with sync_recorder_domain's SeqCst RESTARTING store then active load.
+        let (_, every) = shared.recorder_status.load_sequential().schedule()?;
+        Some((active, every))
+    }
+}
+
 impl Drop for ActiveCapture<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -165,9 +177,7 @@ impl RecorderSampler {
         tx: &mut vescpkg_rs::ProducerPerm<RecorderProdTag>,
         imu: &super::super::imu_callback::ImuToMainTelemetry,
     ) {
-        shared.recorder_capture_active.store(true, Ordering::SeqCst);
-        let _active = ActiveCapture(&shared.recorder_capture_active);
-        if let Some((_, every)) = shared.recorder_status.load_sequential().schedule() {
+        if let Some((_active, every)) = ActiveCapture::try_begin(shared) {
             // The consumer only sets this while capture is quiescent. A sticky
             // reset survives any number of restarts between two IMU callbacks.
             if shared.recorder_reset_phase.load(Ordering::Relaxed) {
@@ -472,6 +482,7 @@ mod recorder_status_tests {
     fn recorder_status_round_trips_all_publication_states() {
         assert!(RecorderStatus::UNAVAILABLE.schedule().is_none());
         assert!(RecorderStatus::IDLE.schedule().is_none());
+        assert!(RecorderStatus::RESTARTING.schedule().is_none());
         for session in [0, 1, u16::MAX] {
             for every in [core::num::NonZeroU8::MIN, core::num::NonZeroU8::MAX] {
                 let status = RecorderStatus::recording(session, every);

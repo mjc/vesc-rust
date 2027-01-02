@@ -1012,6 +1012,9 @@ fn restart_waits_for_old_capture_even_when_session_wraps() {
     shared.with_state(|state| shared.try_drain_recorder_queue(state, &mut io));
     assert_eq!(shared.recorder_queue.len(), 1);
     assert!(shared.recorder_status.load().schedule().is_none());
+    // The closed schedule must leave the outstanding producer's claim intact.
+    sample(&mut sampler, &mut imu.recorder_tx, 11);
+    assert!(shared.recorder_capture_active.load(Ordering::SeqCst));
     assert_eq!(shared.data_recorder_flags_lock_free(), Flags::RECORDING);
     shared
         .recorder_capture_active
