@@ -6,7 +6,7 @@
 //!   DMA) stream patterns and chained heterogeneous strips directly into DMA
 //!   pulses with zero intermediate pixel buffers.
 
-use crate::pattern::{Pattern, PixelContext};
+use crate::pattern::Pattern;
 use crate::pixel::Pixel;
 
 /// Universal WS2812 output trait implemented by both bitbang and DMA drivers.
@@ -94,11 +94,10 @@ pub trait PixelSink {
         len: u8,
         phase: u8,
     ) -> Result<(), Self::Error> {
-        for pos in 0..len {
-            let color = pattern.sample(PixelContext { pos, len, phase });
-            self.push(P::from_color(color))?;
-        }
-        Ok(())
+        pattern
+            .frame(len, phase)
+            .map(P::from_color)
+            .try_for_each(|p| self.push(p))
     }
 
     /// Stream a composable [`PixelSource`] (slice, [`SolidPixels`],
