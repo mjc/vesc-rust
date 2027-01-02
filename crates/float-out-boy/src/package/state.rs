@@ -982,8 +982,10 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
     ) -> Option<vescpkg_rs::SampleRate> {
         let previous = self.imu_filter_frequency;
-        if let Some(rate) = configured {
-            self.recalibrate_imu_frequency(rate, now);
+        if let Some(rate) = configured
+            && rate != self.imu_events.configured_imu_rate
+        {
+            self.update_imu_rate(rate, now, super::imu_callback::ImuRateUpdate::Recalibrate);
         }
         let _ = shared.imu_to_main.read_with_version(|version, frame| {
             if let Some(sample) = frame.published() {
@@ -1018,17 +1020,10 @@ impl FloatOutBoyPackageState {
         self.imu_filter_frequency = tel.imu_filter_frequency;
     }
 
-    pub(in crate::package) fn enqueue_tone_command(
-        &mut self,
-        cmd: super::imu_callback::ImuToneCommand,
-    ) {
-        self.update_imu_events(|events| {
-            events.tone_seq = events.tone_seq.wrapping_add(1);
-            events.tone_cmd = cmd;
-        });
+    fn enqueue_tone_command(&mut self, cmd: super::imu_callback::ImuToneCommand) {
+        self.update_imu_events(|events| events.request_tone(cmd));
         #[cfg(test)]
-        cmd.interpret()
-            .apply(&mut self.test_imu.motor_control, self.imu_filter_frequency);
+        cmd.apply(&mut self.test_imu.motor_control, self.imu_filter_frequency);
     }
 
     fn motor_torque_constant(&self) -> MotorTorqueConstant {
@@ -1144,45 +1139,12 @@ impl FloatOutBoyPackageState {
             now,
             frequency_tracker::TRACKING_POLICY,
         );
-        let start = frequency_tracker::imu_start_frequency(imu_frequency);
         self.update_imu_rate(
             imu_frequency,
             now,
             super::imu_callback::ImuRateUpdate::Initialize,
         );
-        self.imu_filter_frequency = start;
-        #[cfg(test)]
-        {
-            self.test_imu.imu_frequency = frequency_tracker::FrequencyTracker::new(
-                start,
-                now,
-                frequency_tracker::TRACKING_POLICY,
-            );
-            self.test_imu.balance_filter_accel_smoothing =
-                frequency_tracker::balance_filter_accel_smoothing(start);
-        }
-        start
-    }
-
-    fn recalibrate_imu_frequency(
-        &mut self,
-        configured: vescpkg_rs::SampleRate,
-        now: SystemInstant,
-    ) {
-        if configured == self.imu_events.configured_imu_rate {
-            return;
-        }
-        let start = frequency_tracker::imu_start_frequency(configured);
-        self.update_imu_rate(
-            configured,
-            now,
-            super::imu_callback::ImuRateUpdate::Recalibrate,
-        );
-        self.imu_filter_frequency = start;
-        #[cfg(test)]
-        {
-            self.test_imu.imu_frequency.recalibrate(start, now);
-        }
+        self.imu_filter_frequency
     }
 
     fn update_imu_rate(
@@ -1191,12 +1153,15 @@ impl FloatOutBoyPackageState {
         now: SystemInstant,
         update: super::imu_callback::ImuRateUpdate,
     ) {
+        self.imu_filter_frequency = frequency_tracker::imu_start_frequency(configured);
         self.update_imu_events(|events| {
             events.configured_imu_rate = configured;
             events.imu_rate_update = update;
             events.imu_rate_now = now;
             events.imu_rate_epoch = events.imu_rate_epoch.wrapping_add(1);
         });
+        #[cfg(test)]
+        self.test_imu.apply_rate(&self.imu_events);
     }
 
     fn update_imu_events(

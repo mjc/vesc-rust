@@ -98,7 +98,7 @@ fn imu_frequency_change_updates_balance_filter_accel_smoothing_and_filter_rate()
 
 #[test]
 fn latency_tracker_measures_excess_delivery_delay_and_resets_after_imu_restart() {
-    let mut tracker = LatencyTracker::new();
+    let mut tracker = LatencyTracker::default();
     let dt = VescSeconds::from_seconds(0.001);
 
     tracker.update(true, vescpkg_rs::HighResInstant::from_ticks(0), dt);
@@ -119,6 +119,20 @@ fn latency_tracker_measures_excess_delivery_delay_and_resets_after_imu_restart()
     tracker.update(true, vescpkg_rs::HighResInstant::from_ticks(2_000_000), dt);
     tracker.update(true, vescpkg_rs::HighResInstant::from_ticks(2_014_000), dt);
     assert!(tracker.excess_ms().abs() < 1.0e-5);
+}
+
+#[test]
+fn latency_baseline_uses_the_first_interval_even_across_timer_wrap() {
+    use vescpkg_rs::HighResInstant;
+
+    let mut tracker = LatencyTracker::default();
+    let dt = VescSeconds::from_seconds(0.001);
+    tracker.update(true, HighResInstant::from_ticks(u32::MAX - 13_999), dt);
+    // The first interval is 2 ms. Its extra millisecond is the baseline.
+    tracker.update(true, HighResInstant::from_ticks(14_000), dt);
+    assert_f32_eq!(tracker.excess_ms(), 0.0);
+    tracker.update(true, HighResInstant::from_ticks(42_000), dt);
+    assert!((tracker.excess_ms() - 1.0).abs() < 1.0e-4);
 }
 
 #[test]

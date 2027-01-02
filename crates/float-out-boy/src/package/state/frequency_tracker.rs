@@ -7,7 +7,7 @@ pub(in crate::package) const TRACKING_POLICY: vescpkg_rs::SampleRateTrackingPoli
 
 const TIMER_HZ: f32 = 14_000_000.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct LatencyTracker {
     latency: f32,
     latency_min: f32,
@@ -15,55 +15,39 @@ pub(in crate::package) struct LatencyTracker {
     last_stamp: Option<vescpkg_rs::HighResInstant>,
 }
 
-impl Default for LatencyTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LatencyTracker {
-    pub(in crate::package) const fn new() -> Self {
-        Self {
-            latency: 0.0,
-            latency_min: f32::INFINITY,
-            excess_ms: 0.0,
-            last_stamp: None,
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        *self = Self::new();
-    }
-
     pub(in crate::package) fn update(
         &mut self,
         imu_ready: bool,
         timer_now: vescpkg_rs::HighResInstant,
         dt: vescpkg_rs::VescSeconds,
     ) {
-        if !imu_ready {
-            self.reset();
-            return;
-        }
-        let Some(previous) = self.last_stamp.replace(timer_now) else {
-            return;
-        };
-        let delta = timer_now.wrapping_ticks_since(previous);
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_precision_loss,
-            reason = "hardware vcvt.f32.u32 matches C float delta conversion"
-        )]
-        let interval = (delta as f32) / TIMER_HZ;
+        match (imu_ready, self.last_stamp) {
+            (false, _) => *self = Self::default(),
+            (true, None) => {
+                self.last_stamp = Some(timer_now);
+                self.latency_min = f32::INFINITY;
+            }
+            (true, Some(previous)) => {
+                self.last_stamp = Some(timer_now);
+                let delta = timer_now.wrapping_ticks_since(previous);
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_precision_loss,
+                    reason = "hardware vcvt.f32.u32 matches C float delta conversion"
+                )]
+                let interval = (delta as f32) / TIMER_HZ;
 
-        self.latency += interval - dt.as_seconds();
-        if self.latency < self.latency_min {
-            self.latency_min = self.latency;
+                self.latency += interval - dt.as_seconds();
+                if self.latency < self.latency_min {
+                    self.latency_min = self.latency;
+                }
+                self.excess_ms = (self.latency - self.latency_min) * 1_000.0;
+            }
         }
-        self.excess_ms = (self.latency - self.latency_min) * 1_000.0;
     }
 
-    pub(in crate::package) const fn excess_ms(self) -> f32 {
+    pub(in crate::package) const fn excess_ms(&self) -> f32 {
         self.excess_ms
     }
 }

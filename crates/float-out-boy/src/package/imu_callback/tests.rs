@@ -1,6 +1,6 @@
 use super::{
-    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuTone, ImuToneCommand,
-    MainToImuConfigPayload, MainToImuControl, MainToImuFast,
+    FloatOutBoyImuRead, ImuChannelPerms, ImuCore, ImuToMainTelemetry, ImuToneCommand,
+    MainToImuConfigPayload, MainToImuControl, MainToImuEventsPayload, MainToImuFast,
 };
 use crate::balance::BalanceFilter;
 use crate::config::FloatOutBoyConfigImage;
@@ -65,33 +65,49 @@ impl FloatOutBoyImuRead {
 }
 
 #[test]
-fn tone_commands_interpret_only_the_payload_for_their_variant() {
-    assert_eq!(ImuToneCommand::default().interpret(), ImuTone::None);
-    let frequency = Frequency::from_hertz(440.0);
+fn tone_events_apply_once_across_the_main_to_imu_channel() {
+    use super::ImuEventsTag;
+
+    let mut core = ImuCore::new();
+    let rate = core.imu_frequency.filter_frequency();
+    let mut expected = core.motor_control;
+    let mut events = MainToImuEventsPayload::default();
+    let (channel, mut tx) = Seqlock::<_, ImuEventsTag>::new_pair(events);
+    let frequency = Frequency::from_hertz(110.0);
     let intensity = MotorCurrent::new(Current::from_amps(2.0));
-    assert_eq!(ImuToneCommand::stop().interpret(), ImuTone::Stop);
-    assert_eq!(
-        ImuToneCommand::play_tone(frequency, intensity).interpret(),
-        ImuTone::Continuous {
-            frequency,
-            intensity
-        }
-    );
-    let click = WireByte::new(37);
-    assert_eq!(
-        ImuToneCommand::play_click(click).interpret(),
-        ImuTone::Click { current: click }
-    );
+    let current = WireByte::new(37);
+
+    events.request_tone(ImuToneCommand::play_tone(frequency, intensity));
+    channel.write_ref(&mut tx, &events);
+    core.apply_events(&channel.try_read().unwrap());
+    expected.play_tone(frequency, intensity, rate);
+    assert_eq!(core.motor_control, expected);
+
+    events.request_tone(ImuToneCommand::play_click(current));
+    channel.write_ref(&mut tx, &events);
+    core.apply_events(&channel.try_read().unwrap());
+    expected.play_click(current, rate);
+    assert_eq!(core.motor_control, expected);
+
+    core.motor_control.stop_tone();
+    core.apply_events(&channel.try_read().unwrap());
+    assert_eq!(core.motor_control, super::MotorControl::default());
+
+    core.motor_control = expected;
+    events.request_tone(ImuToneCommand::stop());
+    channel.write_ref(&mut tx, &events);
+    core.apply_events(&channel.try_read().unwrap());
+    assert_eq!(core.motor_control, super::MotorControl::default());
 }
 
 #[test]
 fn balance_reset_epoch_clears_the_imu_owned_move_integrator() {
     let mut core = ImuCore::new();
     core.move_integral = MotorTorque::from_newton_meters(4.0);
-    let mut control = MainToImuControl::default();
-    control.events.balance_reset_epoch = 1;
-
-    core.apply_control(&control);
+    core.apply_events(&MainToImuEventsPayload {
+        balance_reset_epoch: 1,
+        ..Default::default()
+    });
 
     assert_eq!(core.move_integral, MotorTorque::ZERO);
 }
@@ -101,7 +117,7 @@ fn default_imu_control_matches_config_image_defaults() {
     let config = FloatOutBoyConfigImage::default();
     let motor_control = config.motor_control();
     let filter = config.filter();
-    let cfg = MainToImuConfigPayload::default();
+    let cfg = ImuCore::new().last_control.cfg;
     let balance_filter = BalanceFilter::default();
 
     assert_eq!(cfg.brake_current, motor_control.brake_current());
@@ -294,7 +310,6 @@ fn imu_callback_sample_age_boundary_accepts_sub_100ms_and_handles_timer_wrap() {
 
 #[test]
 fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
-    use super::MainToImuEventsPayload;
     use crate::package::FloatOutBoyShared;
 
     let state = board(FloatOutBoyRunState::Ready, FloatOutBoyMode::Normal);
@@ -302,6 +317,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         FloatOutBoyShared::from_state_with_perms_for_test(state);
     let mut imu = FloatOutBoyImuRead::from_perms_for_test(imu_perms);
 
+    let defaults = imu.core.last_control;
     assert!(imu.refresh_control(&shared));
     assert!(!imu.refresh_control(&shared));
     let baseline_core = imu.core.clone();
@@ -324,14 +340,14 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
         motor_torque_constant:
             crate::motor_torque::MotorTorqueConstant::try_from_newton_meters_per_amp(0.25).unwrap(),
         mahony_kp: MahonyPitchGain::new(1.75),
-        ..MainToImuConfigPayload::default()
+        ..defaults.cfg
     };
 
     // Unpublished events version: fast must not mutate the accepted control.
     let stale_events_fast = MainToImuFast {
         cfg_ver: baseline_fast.cfg_ver,
         events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-        ..MainToImuFast::default()
+        ..defaults.fast
     };
     shared
         .main_to_imu
@@ -344,7 +360,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let stale_cfg_fast = MainToImuFast {
         cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
         events_ver: next_events_ver,
-        ..MainToImuFast::default()
+        ..defaults.fast
     };
     shared
         .main_to_imu
@@ -366,7 +382,7 @@ fn refresh_control_is_transactional_on_events_or_cfg_version_mismatch() {
     let matching_fast = MainToImuFast {
         cfg_ver: next_cfg_ver,
         events_ver: next_events_ver,
-        ..MainToImuFast::default()
+        ..defaults.fast
     };
     shared
         .main_to_imu

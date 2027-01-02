@@ -48,24 +48,10 @@ pub(in crate::package) enum ImuToneKind {
 /// Motor-current tone command published from Main to IMU.
 #[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct ImuToneCommand {
-    pub(in crate::package) kind: ImuToneKind,
-    pub(in crate::package) frequency: Frequency,
-    pub(in crate::package) intensity: MotorCurrent,
-    pub(in crate::package) click_current: WireByte,
-}
-
-/// Interpreted tone request used after reading the flat seqlock payload.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::package) enum ImuTone {
-    None,
-    Stop,
-    Continuous {
-        frequency: Frequency,
-        intensity: MotorCurrent,
-    },
-    Click {
-        current: WireByte,
-    },
+    kind: ImuToneKind,
+    frequency: Frequency,
+    intensity: MotorCurrent,
+    click_current: WireByte,
 }
 
 impl ImuToneCommand {
@@ -103,31 +89,12 @@ impl ImuToneCommand {
         }
     }
 
-    pub(in crate::package) const fn interpret(self) -> ImuTone {
+    pub(in crate::package) fn apply(self, motor: &mut MotorControl, rate: SampleRate) {
         match self.kind {
-            ImuToneKind::None => ImuTone::None,
-            ImuToneKind::Stop => ImuTone::Stop,
-            ImuToneKind::PlayTone => ImuTone::Continuous {
-                frequency: self.frequency,
-                intensity: self.intensity,
-            },
-            ImuToneKind::PlayClick => ImuTone::Click {
-                current: self.click_current,
-            },
-        }
-    }
-}
-
-impl ImuTone {
-    pub(in crate::package) fn apply(self, motor_control: &mut MotorControl, frequency: SampleRate) {
-        match self {
-            Self::None => {}
-            Self::Stop => motor_control.stop_tone(),
-            Self::Continuous {
-                frequency: tone_frequency,
-                intensity,
-            } => motor_control.play_tone(tone_frequency, intensity, frequency),
-            Self::Click { current } => motor_control.play_click(current, frequency),
+            ImuToneKind::None => {}
+            ImuToneKind::Stop => motor.stop_tone(),
+            ImuToneKind::PlayTone => motor.play_tone(self.frequency, self.intensity, rate),
+            ImuToneKind::PlayClick => motor.play_click(self.click_current, rate),
         }
     }
 }
@@ -175,24 +142,6 @@ impl MainToImuFast {
     }
 }
 
-impl Default for MainToImuFast {
-    fn default() -> Self {
-        Self {
-            cfg_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            events_ver: vescpkg_rs::SeqlockVersion::UNINITIALIZED,
-            setpoint_board: Angle::ZERO,
-            setpoint_brake_tilt: Angle::ZERO,
-            electrical_speed: ElectricalSpeed::default(),
-            motor_current: MotorCurrent::ZERO,
-            vehicle_speed: Speed::ZERO,
-            smoothed_motor_erpm: Rpm::ZERO,
-            move_target: None,
-            ride_state: FloatOutBoyRideState::default(),
-            traction_control: false,
-        }
-    }
-}
-
 /// Slow balance/filter/flywheel configuration payload compared across Main ticks.
 #[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuConfigPayload {
@@ -222,27 +171,12 @@ impl MainToImuConfigPayload {
     }
 }
 
-impl Default for MainToImuConfigPayload {
-    fn default() -> Self {
-        Self {
-            brake_current: DEFAULT_BRAKE_CURRENT,
-            parking_brake_mode: DEFAULT_PARKING_BRAKE_MODE,
-            motor_current_limits: DirectionalCurrentLimits::default(),
-            motor_torque_constant: REFLOAT_COMPAT_TORQUE_CONSTANT,
-            active_balance_loop_config: FloatOutBoyConfig::default_balance_loop_config(),
-            mahony_kp: DEFAULT_MAHONY_KP,
-            mahony_kp_roll: DEFAULT_MAHONY_KP_ROLL,
-            flywheel_offsets: FloatOutBoyFlywheelOffsets::default(),
-        }
-    }
-}
-
 /// Main requests retained until the IMU observes their epochs.
-#[derive(Debug, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, vescpkg_rs::SeqlockField)]
 pub(in crate::package) struct MainToImuEventsPayload {
     pub(in crate::package) balance_reset_epoch: u32,
-    pub(in crate::package) tone_seq: u32,
-    pub(in crate::package) tone_cmd: ImuToneCommand,
+    tone_seq: u32,
+    tone_cmd: ImuToneCommand,
     pub(in crate::package) imu_rate_epoch: u32,
     pub(in crate::package) imu_rate_update: ImuRateUpdate,
     pub(in crate::package) configured_imu_rate: SampleRate,
@@ -252,24 +186,12 @@ pub(in crate::package) struct MainToImuEventsPayload {
     pub(in crate::package) imu_check_now: SystemInstant,
 }
 
-impl Default for MainToImuEventsPayload {
-    fn default() -> Self {
-        Self {
-            balance_reset_epoch: 0,
-            tone_seq: 0,
-            tone_cmd: ImuToneCommand::default(),
-            imu_rate_epoch: 0,
-            imu_rate_update: ImuRateUpdate::Recalibrate,
-            configured_imu_rate: SampleRate::from_hertz(0.0),
-            imu_rate_now: SystemInstant::from_ticks(0),
-            imu_check_epoch: 0,
-            imu_check_running: false,
-            imu_check_now: SystemInstant::from_ticks(0),
-        }
-    }
-}
-
 impl MainToImuEventsPayload {
+    pub(in crate::package) fn request_tone(&mut self, cmd: ImuToneCommand) {
+        self.tone_seq = self.tone_seq.wrapping_add(1);
+        self.tone_cmd = cmd;
+    }
+
     pub(in crate::package) fn default_in_place()
     -> impl vescpkg_rs::pin_init::AlreadyZeroedInit<Self> {
         vescpkg_rs::init_zeroed_in_place!(MainToImuEventsPayload {
@@ -316,7 +238,6 @@ struct ActiveControl {
 }
 
 #[cfg(test)]
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(in crate::package) struct MainToImuControl {
     pub(in crate::package) fast: MainToImuFast,
     pub(in crate::package) cfg: MainToImuConfigPayload,
@@ -364,7 +285,7 @@ impl ImuCore {
             balance_filter: filter,
             balance: LoopState::default(),
             motor_control: MotorControl::default(),
-            latency_tracker: LatencyTracker::new(),
+            latency_tracker: LatencyTracker::default(),
             imu_frequency: FrequencyTracker::new(
                 default_rate,
                 SystemInstant::from_ticks(0),
@@ -380,19 +301,26 @@ impl ImuCore {
             .configure(cfg.mahony_kp, cfg.mahony_kp_roll);
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
-    fn apply_events(&mut self, events: &MainToImuEventsPayload) {
-        if events.imu_rate_epoch != self.last_imu_rate_epoch {
-            self.last_imu_rate_epoch = events.imu_rate_epoch;
-            let start = imu_start_frequency(events.configured_imu_rate);
-            if events.imu_rate_update == ImuRateUpdate::Initialize {
+    pub(in crate::package) fn apply_rate(&mut self, events: &MainToImuEventsPayload) {
+        let start = imu_start_frequency(events.configured_imu_rate);
+        match events.imu_rate_update {
+            ImuRateUpdate::Initialize => {
                 self.imu_frequency =
                     FrequencyTracker::new(start, events.imu_rate_now, TRACKING_POLICY);
                 self.balance_filter_accel_smoothing =
                     balance_filter_accel_smoothing(self.imu_frequency.filter_frequency());
-            } else {
+            }
+            ImuRateUpdate::Recalibrate => {
                 self.imu_frequency.recalibrate(start, events.imu_rate_now);
             }
+        }
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn apply_events(&mut self, events: &MainToImuEventsPayload) {
+        if events.imu_rate_epoch != self.last_imu_rate_epoch {
+            self.last_imu_rate_epoch = events.imu_rate_epoch;
+            self.apply_rate(events);
         }
 
         if events.imu_check_epoch != self.last_imu_check_epoch {
@@ -414,7 +342,7 @@ impl ImuCore {
 
         if events.tone_seq != self.last_tone_seq {
             self.last_tone_seq = events.tone_seq;
-            events.tone_cmd.interpret().apply(
+            events.tone_cmd.apply(
                 &mut self.motor_control,
                 self.imu_frequency.filter_frequency(),
             );
